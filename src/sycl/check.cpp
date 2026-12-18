@@ -392,17 +392,25 @@ int main(int argc, char** argv) try {
         fixture(queue, qwen4::QUANT_Q8_0);
         fixture(queue, qwen4::QUANT_Q8_0, 36);
         fixture(queue, qwen4::QUANT_Q8_0, 36, 8);
+        fixture(queue, qwen4::QUANT_Q8_0, 37, 8);
         // Wide mixer tiles, an incomplete 256-lane stride and an odd row count.
         fixture(queue, qwen4::QUANT_Q8_0, 260, 256);
         fixture(queue, qwen4::QUANT_Q8_0, 12, 129);
         fixture(queue, qwen4::QUANT_Q8_0, 13, 129);
         fixture(queue, qwen4::QUANT_F32, 256, 2048);
         fixture(queue, qwen4::QUANT_BF16, 64, 2048);
+        // Above 256 rows the BF16 projection uses a single subgroup per row.
+        fixture(queue, qwen4::QUANT_BF16, 257, 2048);
         fixture(queue, qwen4::QUANT_Q4_K);
         // Exercise four-row prompt tiles as well as the odd-height fallback.
         fixture(queue, qwen4::QUANT_Q4_K, 36);
         fixture(queue, qwen4::QUANT_Q5_K, 36);
         fixture(queue, qwen4::QUANT_IQ4_XS, 36);
+        // An even height outside the four-row tile selects paired K rows
+        // and the single-row IQ4_XS fallback.
+        fixture(queue, qwen4::QUANT_Q4_K, 34, 8);
+        fixture(queue, qwen4::QUANT_Q5_K, 34, 8);
+        fixture(queue, qwen4::QUANT_IQ4_XS, 34, 8);
         fixture(queue, qwen4::QUANT_Q6_K);
         fixture(queue, qwen4::QUANT_Q6_K, 36);
         fixture(queue, qwen4::QUANT_Q6_K, 37, 8);
