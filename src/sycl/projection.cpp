@@ -149,9 +149,9 @@ std::array<float, 8> iq_values(const uint8_t* p, unsigned lane) {
     return values;
 }
 
-// For grouped prefill, reuse each activation across adjacent rows.
+// Reuse each activation across adjacent rows in tiled IQ projections.
 // Keep separate accumulators so neither the dot order nor the subgroup
-// reduction changes. Single-vector projections still compute one row.
+// reduction changes. Single-row projections also use this helper.
 template<qwen4::Quant quant, size_t Rows, size_t N>
 std::array<Dots<N>, Rows> iq_dot(const uint8_t* p, size_t stride,
                                  const std::array<const float*, N>& inputs,
@@ -165,14 +165,14 @@ std::array<Dots<N>, Rows> iq_dot(const uint8_t* p, size_t stride,
 #pragma unroll
         for (size_t t = 0; t < N; ++t) {
             // The eight contiguous channels owned by this lane are shared
-            // by every row. Keep scalar loads for single-row decode.
+            // by every row. Single-row callers can have unaligned inputs.
             const float* src = inputs[t] + base + lane * 8;
             sycl::float8 xs;
             if constexpr (Rows == 1) {
 #pragma unroll
                 for (size_t j = 0; j < 8; ++j) xs[j] = src[j];
             } else {
-                // Grouped IQ inputs start on a float8 boundary. Blocks
+                // Tiled IQ inputs start on a float8 boundary. Blocks
                 // contain 256 channels and each lane advances by eight.
                 std::memcpy(&xs, std::assume_aligned<sizeof(xs)>(src), sizeof(xs));
             }
@@ -720,6 +720,28 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
         std::array<int, Routes::max_active> ids;
         std::copy_n(routes.ids.begin(), ids.size(), ids.begin());
         const bool separate = routes.separate_inputs;
+        if constexpr (quant == qwen4::QUANT_IQ3_XXS || qwen4::iq_lowbit::is_type(quant)) {
+            // A decode subgroup loads each activation once for two adjacent
+            // rows. Consecutive groups traverse the same expert's weights.
+            if (routes.subgroup32 && rows % 2 == 0 &&
+                reinterpret_cast<uintptr_t>(inputs) % sizeof(sycl::float8) == 0) {
+                const sycl::nd_range<2> tasks({routes.count, rows / 2 * lanes}, {1, lanes});
+                done = queue.parallel_for(tasks, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+                    const size_t slot = it.get_group(0), row = 2 * it.get_group(1);
+                    const unsigned lane = it.get_local_id(1);
+                    const auto* p = data + (size_t(ids[slot]) * rows + row) * stride;
+                    const auto* x = inputs + (separate ? slot * width : 0);
+                    const auto sums = iq_dot<quant, 2>(p, stride, std::array{x}, width, lane);
+#pragma unroll
+                    for (size_t r = 0; r < 2; ++r) {
+                        const float v = sycl::reduce_over_group(it.get_sub_group(), sums[r].sums[0],
+                                                                sycl::plus<float>());
+                        if (!lane) y[slot * rows + row + r] = v;
+                    }
+                });
+                return;
+            }
+        }
         auto project_row = [=](sycl::nd_item<2> item, auto group) {
             const size_t row = item.get_group(0);
             const size_t lane = item.get_local_id(0);

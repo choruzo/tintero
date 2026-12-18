@@ -228,19 +228,25 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
             DeviceBuffer<ExpertGroup> table(queue, Routes::capacity);
             groups.upload(queue, routes, table);
             for (bool separate : {false, true}) {
-                routes.separate_inputs = separate;
-                project(queue, type, width, matrices, xs, ys, height, routes).wait_and_throw();
-                queue.copy(ys.data(), outputs.data(), ys.size()).wait_and_throw();
-                for (size_t slot = 0; slot < count; ++slot) {
-                    const size_t index = separate ? slot : slot / 2;
-                    queue.copy(inputs.data() + index * width, input.data(), width).wait_and_throw();
-                    project(queue, type, width, matrices, input, result, height,
-                            {.ids = {routes.ids[slot]}, .subgroup32 = true}).wait_and_throw();
-                    queue.copy(result.data(), single.data(), height).wait_and_throw();
-                    for (size_t r = 0; r < height; ++r)
-                        if (outputs[slot * height + r] != single[r])
-                            throw std::runtime_error("IQ expert mismatch at slot " + std::to_string(slot));
-                }
+                auto compare = [&](Routes& current) {
+                    current.separate_inputs = separate;
+                    project(queue, type, width, matrices, xs, ys, height, current).wait_and_throw();
+                    queue.copy(ys.data(), outputs.data(), ys.size()).wait_and_throw();
+                    for (size_t slot = 0; slot < current.count; ++slot) {
+                        const size_t index = separate ? slot : slot / (current.count / current.tokens);
+                        queue.copy(inputs.data() + index * width, input.data(), width).wait_and_throw();
+                        project(queue, type, width, matrices, input, result, height,
+                                {.ids = {current.ids[slot]}, .subgroup32 = true}).wait_and_throw();
+                        queue.copy(result.data(), single.data(), height).wait_and_throw();
+                        for (size_t r = 0; r < height; ++r)
+                            if (outputs[slot * height + r] != single[r])
+                                throw std::runtime_error("IQ expert mismatch at slot " + std::to_string(slot));
+                    }
+                };
+                compare(routes);
+                // One token, all eight routes, with a different expert order.
+                Routes decode{.ids = {7, 0, 3, 5, 1, 6, 2, 4}, .count = 8, .subgroup32 = true};
+                compare(decode);
             }
             // Compare all 2,048 route slots, including indices above 255, to
             // the generic projection split across several submissions.
