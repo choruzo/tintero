@@ -368,6 +368,36 @@ sycl::event wide_prompt(sycl::queue& queue, const uint8_t* data, const float* in
     });
 }
 
+// The common single-token projections have fixed channel counts. Keep
+// their packed GGUF rows and the lane order used by the general kernels.
+template<qwen4::Quant quant, size_t width, size_t lanes>
+sycl::event fixed_dot(sycl::queue& queue, const uint8_t* data, const float* x, float* y, size_t rows) {
+    constexpr bool q8 = quant == qwen4::QUANT_Q8_0;
+    constexpr bool q6 = quant == qwen4::QUANT_Q6_K;
+    static_assert(q8 || q6 || quant == qwen4::QUANT_F32 || quant == qwen4::QUANT_BF16);
+    constexpr size_t stride = q8 ? width / 32 * 34 : q6 ? width / 256 * 210 :
+                              width * (quant == qwen4::QUANT_F32 ? 4 : 2);
+    return queue.parallel_for(sycl::nd_range<1>(rows * lanes, lanes),
+                              [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const size_t row = it.get_group(0);
+        const unsigned lane = it.get_local_id(0);
+        const auto* p = data + row * stride;
+        float sum = 0;
+        if constexpr (q6) {
+            sum = q6_dot(p, x, width, lane).sums[0];
+        } else {
+#pragma unroll 8
+            for (unsigned j = lane; j < width; j += lanes)
+                sum += qwen4::unpack<quant>(p, int(j)) * x[j];
+        }
+        if constexpr (lanes == 32)
+            sum = sycl::reduce_over_group(it.get_sub_group(), sum, sycl::plus<float>());
+        else
+            sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+        if (!lane) y[row] = sum;
+    });
+}
+
 // The first work-group dimension covers independent column tiles in a prompt chunk.
 template<qwen4::Quant quant, size_t n, bool mixer_up = false>
 bool dense_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, float* y,
@@ -540,6 +570,11 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             if (routes.subgroup32 && wide && routes.count == 1 &&
                 queue.get_device().get_info<sycl::info::device::max_work_group_size>() >= 256) {
                 const auto* first = data + size_t(routes.ids[0]) * rows * stride;
+                constexpr size_t channels = q8 ? 8192 : 2048;
+                if (width == channels) {
+                    done = fixed_dot<quant, channels, 256>(queue, first, inputs, y, rows);
+                    return;
+                }
                 done = queue.parallel_for(sycl::nd_range<1>(rows * 256, 256), [=](sycl::nd_item<1> item) {
                     const size_t row = item.get_group(0);
                     const size_t lane = item.get_local_id(0);
@@ -580,6 +615,13 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
         // the routing array nor a second work-group dimension.
         if (routes.subgroup32 && routes.count == 1) {
             const auto* first = data + size_t(routes.ids[0]) * rows * stride;
+            if constexpr (q8 || quant == qwen4::QUANT_Q6_K) {
+                constexpr size_t channels = q8 ? 256 : 2048;
+                if (width == channels) {
+                    done = fixed_dot<quant, channels, lanes>(queue, first, inputs, y, rows);
+                    return;
+                }
+            }
             done = queue.parallel_for(sycl::nd_range<1>(rows * lanes, lanes),
                                       [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
                 const size_t row = item.get_group(0);
