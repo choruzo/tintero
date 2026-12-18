@@ -262,10 +262,9 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
               << " max_abs_error=" << max_error << " PASS\n";
 }
 
-void fixture(sycl::queue& queue, uint32_t type, size_t rows = 37) {
+void fixture(sycl::queue& queue, uint32_t type, size_t rows = 37, size_t blocks = 3) {
     int elems, bytes;
     if (!strata::block_geometry(type, elems, bytes)) throw std::logic_error("Unknown block");
-    constexpr size_t blocks = 3;
     std::vector<uint8_t> data(rows * blocks * bytes);
     for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i * 83 + i / 13);
     for (size_t b = 0; b < rows * blocks; ++b) {
@@ -367,6 +366,10 @@ int main(int argc, char** argv) try {
         check_routes(queue);
         fixture(queue, qwen4::QUANT_Q8_0);
         fixture(queue, qwen4::QUANT_Q8_0, 36);
+        // Wide mixer tiles, an incomplete 256-lane stride and an odd row count.
+        fixture(queue, qwen4::QUANT_Q8_0, 260, 256);
+        fixture(queue, qwen4::QUANT_Q8_0, 12, 129);
+        fixture(queue, qwen4::QUANT_Q8_0, 13, 129);
         fixture(queue, qwen4::QUANT_Q4_K);
         // Exercise four-row prompt tiles as well as the odd-height fallback.
         fixture(queue, qwen4::QUANT_Q4_K, 36);
