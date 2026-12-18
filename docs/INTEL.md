@@ -2144,3 +2144,32 @@ After installation the 1,024-token padded question with the 32K
 preset reached 274.29 tok/s prefill and 41.24 tok/s decode over
 three warm repetitions. The warm-up and all timed outputs matched
 the 48 archived IDs. We removed the private n-gram copy.
+
+### B50 expert IQ projection screening
+
+We repeated the cold technical document benchmark on the installed
+`b4b727b4` tree with the 32K preset. The first 16,384-input request
+ran at 258.50 tok/s and the 32,721-input request at 254.55 tok/s.
+The private n-gram shard accounted for 566.68 and 1,051.84 MiB of
+reads respectively. Both reproduced the 48 reference output IDs.
+
+We used the [same event profiling procedure](#profiling-routed-experts)
+on the 1,024-token padded question. These two-run means include all
+routed gate, up and down projections across 40 layers. The uninstrumented
+control reached 278.97 tok/s over three warm runs (median).
+
+| Experimental kernel | Routed IQ µs/input | Instrumented prefill tok/s |
+| --- | ---: | ---: |
+| Four rows, up to eight slots, SIMD32 | 934.06 | 264.45 |
+| Precompute signed IQ3_S grids | 920.05 | 263.25 |
+| Decode weights two rows at a time | 1,171.47 | 254.77 |
+| Load all activations before decoding each row | 1,138.07 | 253.87 |
+| Eight rows, up to eight slots | 5,411.31 | 122.48 |
+| SIMD16 with two channel halves per lane | 994.17 | 263.52 |
+
+Each entry reproduced all 48 output IDs in both trials. The signed
+grid lookup saved little time and the other projections also ran
+slightly faster during that trial. We kept the original grid.
+A separate activation layout experiment and a two-row SIMD16 variant
+changed the output IDs and were rejected. The logs and source
+snapshots are under `benchmarks/b50-iq-b4b727b4/` on the Intel host.
