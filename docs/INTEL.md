@@ -1,7 +1,8 @@
 # Experimental Intel SYCL backend
 
-For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json)
-and [latest prefill measurements](#b50-grouped-iq-loads-and-device-resident-mixer-outputs).
+For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json),
+[decode measurements](#b50-single-token-projections-and-moe-routing)
+and [prefill measurements](#b50-grouped-iq-loads-and-device-resident-mixer-outputs).
 The [default resident preset](qwen4/sycl-b50-resident.json) keeps a
 2,048-position context.
 
@@ -9,7 +10,8 @@ The initial target is the Intel Arc Pro B50. The hybrid Qwen4 engine uses SYCL
 for dense, shared-expert and routed-expert matrix-vector products. The existing
 Qwen4 reference model handles sparse position selection, routing and
 stochastic sampling on the host. Standalone dense projections synchronize
-with the host after copying back each output chunk.
+with the host after each output chunk. Selected single-token kernels
+write their results directly to host USM.
 
 For greedy decoding without penalties or logit dumps, the GPU reduces
 cached vocabulary projections to a score and token ID per tile. The host
@@ -2340,3 +2342,89 @@ The private n-gram shard matched the original by SHA-256 and was
 removed after testing. After installation, the 1,024-token padded
 question on the 32K preset reproduced the 48 reference IDs, with a
 median 300.02 tok/s prefill and 41.59 tok/s decode over three warm runs.
+
+### B50 single-token projections and MoE routing
+
+We compared `31691144` with `ba5d7809` on the same Arc Pro B50 at
+the stock 70 W limit. Both used the same two Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS
+shards, 13,824 MiB weight cache, preloaded experts, XMX attention,
+greedy sampling and no thinking. We used the 2,048-position preset
+except for the long-context tests.
+
+A temporary profiling build timed projection events on the in-order
+queue. The routed IQ kernels accounted for about 4.5 ms per token,
+the two Q8 mixer projections for 3.5 ms and the Q6_K vocabulary
+projection for 2.2 ms. Profiling itself slowed generation. We used
+the event times to select experiments and disabled profiling for all
+throughput comparisons. Reordering expert routes and fixing the IQ
+projection dimensions gave no consistent gain.
+
+* `584e28cf` and `eab9b5ca` use reusable host USM for single-token
+  mixer, expert, attention and recurrent outputs. The host waits for
+  the queue before reading the results. The projection checker compares
+  device and host output bytes.
+* `8ebb472f` specializes the common Q8_0, Q6_K, F32 and BF16 widths.
+  The packed weights, lane assignments and FP32 accumulation order stay
+  the same.
+* `ba5d7809` interleaves four independent RMS sums and runs the cached
+  MoE router directly on the mixer output. The host receives the router
+  logits and injection factors together. The experts reuse the same
+  hidden vector on the GPU. One subgroup computes the paired 2,048-wide
+  Q8_0 gate and up rows and their SwiGLU product for the 512-channel
+  shared expert. Uncached or unsupported shapes retain the fallback.
+
+#### Decode measurements
+
+The short tests used `python3 -m tools.sycl_decode_bench` with the
+default question, `--pad-to 256`, and the 62-token list request with
+`--tokens 512`. Each short test used two independent engine starts per
+version, each with a full warm-up and three timed requests. The table
+reports the median across all six timed requests. Decode rates exclude
+the first output token and all prefill time. Prompt reuse was disabled.
+
+| Input tokens | Output tokens | Control tok/s | Candidate tok/s | Change |
+| ---: | ---: | ---: | ---: | ---: |
+| 41 | 48 | 41.70 | 44.62 | +7.0% |
+| 256 | 48 | 41.97 | 44.41 | +5.8% |
+| 62 | 512 | 41.51 | 44.32 | +6.8% |
+
+For the sustained list request the two control medians were 41.642
+and 41.406 tok/s. The two candidate medians were 44.334 and 44.264
+tok/s. All runs reproduced the 512 reference IDs. The 41-token prompt
+also matched all 48 IDs with `--no-xmx`, at 41.47 and 44.36 tok/s
+respectively across three warm runs per build.
+
+For longer contexts we padded the same list request with the repeated
+sentence from the benchmark. Each engine first answered a short
+request, then processed the full input with zero prompt reuse on the
+32K preset. These are individual runs with synthetic padding. They
+do not measure cold document throughput.
+
+| Input tokens | Output tokens | Control decode tok/s | Candidate decode tok/s | Control prefill tok/s | Candidate prefill tok/s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 512 | 38.17 | 42.32 | 292.60 | 296.71 |
+| 32,257 | 512 | 38.37 | 42.10 | 293.22 | 293.59 |
+
+All 512 IDs agreed at each length. The longer case uses 32,257 input
+positions plus 511 decode steps to fill the 32,768-position context.
+The first output comes from the last prefill position.
+
+#### Validation and recovery
+
+All three CPU and four GPU tests passed, including XMX attention.
+The independent FP16 and INT8 matrix tests passed for both tile heights.
+We compared finite FP32 logits from both executables at 20, 2,048 and
+4,096 input tokens (32, 48 and 48 outputs). All 31,784,960 entries were
+byte-identical. The known variation between the first and second server
+requests on the synthetic 4,096-token case still starts at output 30 in
+both builds. All 48 IDs matched between builds on each corresponding
+pass.
+
+The Intel workspace retains the previous engine and checker in
+`benchmarks/b50-decode-31691144/base-build/`, alongside the control
+sources, test logs, output IDs and profiling experiments in the parent
+directory. The candidate engine SHA-256 is
+`4f076fb16e99d16697e5ff5de39b8a948a510baeb3980ac7266e58fa57b601ab`.
+
+After installation the default 41-token benchmark reproduced all
+48 IDs at a median 44.97 decode tok/s across three warm runs.
