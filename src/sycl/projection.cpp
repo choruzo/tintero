@@ -393,13 +393,14 @@ sycl::event dense_rows(sycl::queue& queue, const uint8_t* data, const float* x, 
             }
         } else {
 #pragma unroll 1
-            for (size_t b = 0; b < width / 256; ++b) {
+            for (unsigned b = 0; b < width / 256; ++b) {
                 float xs[8];
 #pragma unroll
                 for (size_t j = 0; j < 8; ++j) xs[j] = x[b * 256 + j * 32 + lane];
 #pragma unroll
                 for (size_t r = 0; r < height; ++r) {
-                    const auto w = k_values<quant>(data + (row + r) * stride + b * bytes, lane);
+                    const auto offset = static_cast<uint32_t>((row + r) * stride + b * bytes);
+                    const auto w = k_values<quant>(data + offset, lane);
 #pragma unroll
                     for (size_t j = 0; j < 8; ++j) sums[r] += w[j] * xs[j];
                 }
@@ -663,7 +664,8 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             if constexpr (quant == qwen4::QUANT_Q4_K || quant == qwen4::QUANT_Q5_K ||
                           quant == qwen4::QUANT_IQ4_XS) {
                 constexpr size_t height = quant == qwen4::QUANT_IQ4_XS ? 4 : 2;
-                if (rows % height == 0) {
+                // Block offsets within a chunk fit in a 32-bit register.
+                if (rows % height == 0 && rows * stride <= UINT32_MAX) {
                     done = dense_rows<quant>(queue, first, inputs, y, width, rows, stride);
                     return;
                 }

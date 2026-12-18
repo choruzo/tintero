@@ -1,6 +1,7 @@
 #include "moe.hpp"
 #ifdef TINTERO_SYCL
 #include "sycl/prompt_parallel.hpp"
+#include <limits>
 #endif
 
 #include <algorithm>
@@ -21,19 +22,39 @@ std::vector<Expert> route(std::span<const float> logits, int64_t count) {
         throw std::runtime_error("invalid Qwen4 active expert count");
     }
     std::vector<Expert> experts;
-    experts.reserve(logits.size());
-    for (size_t i = 0; i < logits.size(); ++i) {
-        if (!std::isfinite(logits[i])) {
-            throw std::runtime_error("non-finite Qwen4 router logit");
+#ifdef TINTERO_SYCL
+    // Visit experts in ID order. Strict comparisons preserve the lower
+    // ID on ties, including at the cutoff for the last selected slot.
+    if (count == 8) {
+        experts.resize(8, Expert{-1, -std::numeric_limits<float>::infinity()});
+        for (size_t i = 0; i < logits.size(); ++i) {
+            const float value = logits[i];
+            if (!std::isfinite(value)) throw std::runtime_error("non-finite Qwen4 router logit");
+            if (value <= experts.back().weight) continue;
+            size_t slot = 7;
+            while (slot && value > experts[slot - 1].weight) {
+                experts[slot] = experts[slot - 1];
+                --slot;
+            }
+            experts[slot] = {static_cast<int>(i), value};
         }
-        experts.push_back({static_cast<int>(i), logits[i]});
+    } else
+#endif
+    {
+        experts.reserve(logits.size());
+        for (size_t i = 0; i < logits.size(); ++i) {
+            if (!std::isfinite(logits[i])) {
+                throw std::runtime_error("non-finite Qwen4 router logit");
+            }
+            experts.push_back({static_cast<int>(i), logits[i]});
+        }
+        std::partial_sort(experts.begin(), experts.begin() + count, experts.end(),
+                          [](const Expert& a, const Expert& b) {
+                              if (a.weight == b.weight) return a.id < b.id;
+                              return a.weight > b.weight;
+                          });
+        experts.resize(count);
     }
-    std::partial_sort(experts.begin(), experts.begin() + count, experts.end(),
-                      [](const Expert& a, const Expert& b) {
-                          if (a.weight == b.weight) return a.id < b.id;
-                          return a.weight > b.weight;
-                      });
-    experts.resize(count);
 
     // Softmax over the selected logits equals softmax over all experts followed
     // by renormalization over the selected experts.
