@@ -1,7 +1,7 @@
 # Experimental Intel SYCL backend
 
 For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json),
-[decode measurements](#b50-two-row-iq-decode)
+[decode measurements](#b50-dense-projections-and-recurrent-decode)
 and [prefill measurements](#b50-grouped-iq-loads-and-device-resident-mixer-outputs).
 The [default resident preset](qwen4/sycl-b50-resident.json) keeps a
 2,048-position context.
@@ -158,11 +158,15 @@ the pools complete at its own position.
 Sparse prefill loads selected rows directly from the KV cache into
 the XMX value tile with Intel's indexed `joint_matrix_apply`. Single-token
 decode still gathers the rows into a compact buffer (2 MiB for 2,048
-positions and two 256-channel KV heads). The ordinary kernel handles
+positions and two 256-channel KV heads). In the tiled decode path,
+the subgroup scoring the first four query heads for a KV head also
+writes the selected V rows into contiguous 16-column strips for XMX.
+Each complete tile uses the original row order. The ordinary kernel handles
 the final partial tile and groups whose query count per KV head is not
-divisible by four. With at least 256 positions in the score buffer, a
-32-lane subgroup can share a key across four query heads, or eight in
-a prompt batch when the group size permits.
+divisible by four. A 32-lane subgroup scores two keys across four query
+heads starting at 16 positions during decode. Prompt batches use tiled
+scoring from 256 positions and can share keys across eight query heads
+when the group size permits.
 On shutdown, `xmx_attention_calls` counts layer/token pairs using XMX.
 `xmx_attention_launches` counts the actual value-product kernel launches.
 Both can be zero for short prompts or uncached attention.
@@ -243,7 +247,9 @@ Larger selections and on-demand mode use the single-expert path.
 
 The merged stream mixer also keeps both projections and the gating step
 on the device when its two matrices are cached. It returns the mixed hidden
-vector and the residual weights together. A cold or partially evicted chain
+vector and the residual weights together. For a cached recurrent block,
+the mixed vector stays on device and the host receives the projected
+block output and the residual weights together. A cold or partially evicted chain
 uses the ordinary per-projection path to populate the cache. Floating-point
 rounding can differ slightly between these paths.
 
@@ -271,8 +277,10 @@ above `1e-4 * (1 + abs(reference))` fail. Specialized kernels cover Q8_0,
 Q4_K, Q5_K, Q6_K, IQ4_XS, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S.
 The general kernel shares the Qwen4 scalar decoders for F32, F16, BF16,
 Q5_0, Q2_K, Q3_K and IQ4_NL.
-On GPUs advertising 32-wide subgroups, each dense row normally uses one
-subgroup for reduction. Batched Q8_0 retains a work-group reduction.
+On GPUs advertising 32-wide subgroups, a decode subgroup can share
+activations between two Q4_K, Q5_K or rank-256 Q8_0 rows, or four
+IQ4_XS rows. Other heights use a single row per subgroup. Batched
+Q8_0 retains a work-group reduction.
 Wide single-matrix Q8_0 projections with at least 4,096 columns
 and at most 512 rows use 256 work-items per row on supported GPUs.
 Single F32 and BF16 matrices use the same work-group size with at least
@@ -2519,3 +2527,123 @@ The Intel host keeps the stable engine and checker from `f977beed` in
 the profiles, test logs, reference IDs and experimental builds. The
 new engine SHA-256 is
 `5f215fd11573a46a996fe64a7acde20d99cb3cd7a4f1de98d1e50d4dff274d79`.
+
+### B50 dense projections and recurrent decode
+
+We continued from `351cc3e2` with the same two GGUF shards, quantization,
+13,824 MiB cache, resident experts, greedy sampling, thinking disabled,
+XMX attention and the stock 70 W limit. We reused the list request and
+timing convention from [two-row IQ decode](#b50-two-row-iq-decode).
+Each 512-output request measures 511 decode steps after the first token.
+The 62-token input uses the 2,048-position preset.
+
+* `966173d3` shares each set of activations across four Q4_K, Q5_K or
+  IQ4_XS rows. The Q6_K vocabulary projection retained its original
+  kernel because four rows increased its measured GPU time.
+* `109ba31a` pairs rank-256 Q8_0 mixer rows, loads both IQ3_S grid codes
+  together and specializes 2,048-channel BF16 projections. The order of
+  FP32 additions within each lane and across the subgroup stays unchanged.
+* `e59e330f` reuses host USM for mixer normalization and small single-chunk
+  readbacks. `5e5a6214` keeps the recurrent input on the in-order queue.
+  Scratch buffers are sized before submitting either operation.
+* `a55c6a4f` scores two keys per subgroup during tiled decode and packs
+  sparse values during the score kernel. This removes a separate gather
+  launch for each eligible layer without increasing the KV allocation.
+* `0289af36` projects the cached shared expert gate alongside the 256
+  F32 router rows. The shared scalar stays in device memory until the
+  expert sum consumes it. The original projection remains available for
+  other shapes and cache misses.
+* `0b7b3220` uses two rows for Q4_K and Q5_K and keeps four for IQ4_XS.
+  It also starts tiled attention scoring at 16 positions for decode.
+* `897d42aa` keeps the best eight expert scores in descending order as
+  the host visits the router outputs. Strict comparisons preserve the
+  lower expert ID on ties. Dense kernels now use 32-bit block offsets
+  when the entire matrix fits. Larger matrices retain full-width offsets.
+
+Event profiling guided the kernel choices. Combining multiple subgroups
+per work-group increased GPU time for both dense and IQ projections.
+Separate Q8 scale storage, larger IQ3_S lookup tables and integer
+reassociation of K-quant scales did not yield a consistent speedup.
+Throughput measurements used builds without event profiling.
+
+We rejected an interleaved two-row recurrent update despite 50.89 tok/s on the
+41-token question. It failed the comparison between scalar steps and
+batched recurrence. On the 20-token fixture, its maximum absolute
+logit difference was 0.000386. The released kernel still updates one
+state row per group. A separate prototype that handled the two rows
+sequentially matched the short logits but reached 49.975 tok/s over
+512 outputs, close to the single-row control at 49.929. Host builds
+with AVX2 or AVX-512 changed the captured logits and were discarded.
+
+#### Sustained decode measurements
+
+For the list request we started a fresh engine per build in each round,
+warmed it with one full request and timed three more. The table compares
+the original control with the final build. Each build's second round
+followed long-context tests. Every request reproduced the 512 reference IDs.
+
+| Build | Round A tok/s | Round B tok/s | Six-run median tok/s |
+| --- | --- | --- | ---: |
+| `351cc3e2` | 47.136, 46.975, 46.485 | 45.599, 45.683, 45.738 | 46.1115 |
+| `897d42aa` | 50.396, 50.299, 50.159 | 49.873, 50.102, 50.077 | 50.1305 |
+
+The median rose by 8.72%. Across all 3,066 timed steps the new engine
+averaged 50.15 tok/s. The two round medians were 50.299 and 50.077.
+Five of the six requests exceeded 50 tok/s. One fell to 49.873.
+
+For comparison, `0b7b3220` reached 50.719, 49.931 and 49.929 tok/s
+in three rounds of three requests. Its nine-run median was 49.968.
+The small difference between these two candidates is within the
+observed run-to-run variation.
+
+For 48 outputs, the 41- and 256-token prompts reached 50.830 and
+50.435 tok/s respectively, up from 46.567 and 46.632 for the same three
+warm requests. With XMX disabled, the 41-token prompt reached 49.983
+tok/s. All three cases reproduced the archived token IDs.
+
+#### Long-context checks
+
+The long tests used the 32K preset with the same list request padded
+with repeated text. Each context length used two engine starts. After
+warming each engine with 48 outputs on the unpadded question, we ran
+one full padded request on the first start and two on the second.
+Every request processed its entire input. At 32,257 input tokens the
+511 measured steps fill the 32,768 positions exactly.
+
+| Input tokens | Decode runs in tok/s | Median decode tok/s | Median prefill tok/s | Matching IDs |
+| ---: | --- | ---: | ---: | ---: |
+| 16,384 | 46.495, 47.799, 47.864 | 47.799 | 295.14 | 1,536 / 1,536 |
+| 32,257 | 46.347, 47.725, 47.737 | 47.725 | 294.18 | 1,536 / 1,536 |
+
+The previous individual runs on the same inputs reached 42.31 and
+42.41 decode tok/s. All six new runs exceeded 45 tok/s. These timings
+apply to synthetic padding. Real documents can have different expert
+routes and page-cache behavior.
+
+To reproduce the inputs with the standard benchmark, use the list
+prompt above with `--config docs/qwen4/sycl-b50-32k.json --tokens 512`
+and `--pad-to 16384` or `--pad-to 32257`. The standard CLI warms up
+with the entire padded request. The recorded long runs used only the
+short question for warm-up.
+
+#### Correctness and deployment
+
+The three CPU and four GPU tests passed, including XMX attention.
+Both FP16 shapes and both INT8 shapes passed the standalone matrix
+check. The expanded projection checker covers odd mixer rows, the
+257-row BF16 path and heights divisible by two but not four. The
+20-, 2,048- and 4,096-token cases reproduced all 31,784,960 archived
+FP32 logits byte for byte. The synthetic 4,096-token server case
+still diverges at token 30 between its first and second requests on
+both builds. Like-for-like requests matched all 48 IDs.
+
+A separate host comparison against the previous partial sort checked
+20,000 router inputs with random scores, ties and all-equal scores.
+All selected IDs and normalized FP32 weights matched bit for bit.
+The selector also rejected NaN and both infinities.
+
+The Intel workspace retains the previous engine and checker in
+`benchmarks/b50-decode-351cc3e2/base-build/`. The parent directory holds
+the profiles, test logs, recorded tokens and experimental builds. The
+validated engine SHA-256 is
+`714d94e0d9a7b1a39a132d415152e2fc592f06ea7089c6f215d5e5cd52865921`.
