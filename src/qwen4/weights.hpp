@@ -102,6 +102,8 @@ public:
                      std::span<const float> x, size_t width, size_t batch, Vec& result, bool keep_hidden = false);
     bool mul_batch(const std::string& name, PromptInput x, Vec& result);
     Vec moe_batch(int layer, PromptInput hidden, size_t n);
+    Vec mix_moe(int layer, const std::string& down, const std::string& up,
+                std::span<const float> normalized, size_t width, Vec& inject);
     enum class ExpertBatch { none, routed, complete };
     ExpertBatch expert_batch(const std::string& prefix, const Vec& x,
                              const std::vector<int>& ids, const Vec& scales, Vec& output) {
@@ -169,7 +171,16 @@ public:
 
 private:
 #ifdef TINTERO_SYCL
-    // For batch > 1, moe_batch has already uploaded the router input.
+    // A cached single-token router can consume the hidden vector before
+    // the mixer synchronizes, returning its logits and the injection factors.
+    struct Router {
+        std::string name;
+        Vec logits;
+    };
+    bool mix(const std::string& down, const std::string& up, std::span<const float> x,
+             size_t width, size_t batch, Vec& result, bool keep_hidden, Router* router);
+    Vec routed(const std::string& prefix, PromptInput hidden, size_t n, const Vec& logits);
+    // Batched or resident input has already been uploaded by the router.
     ExpertBatch expert_batch(const std::string& prefix, PromptInput x,
                              const std::vector<int>& ids, const Vec& scales, Vec& output, size_t batch);
 #endif

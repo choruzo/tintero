@@ -88,17 +88,33 @@ struct Mixer {
     }
 
     void normalize(const Vec& residual, float* normalized) const {
+        auto apply = [&](size_t base, float squares) {
+            const float scale = 1.0f / std::sqrt(squares / width + epsilon);
+            for (int i = 0; i < width; ++i)
+                normalized[base + i] = residual[base + i] * scale * gamma[base + i];
+        };
+#ifdef TINTERO_SYCL
+        // Interleave independent RMS sums without reordering any stream.
+        if (streams == 4 && width == 2048) {
+            float squares[4]{};
+            for (int i = 0; i < 2048; ++i) {
+                for (int s = 0; s < 4; ++s) {
+                    const float value = residual[s * 2048 + i];
+                    squares[s] += value * value;
+                }
+            }
+            for (int s = 0; s < 4; ++s) apply(s * 2048, squares[s]);
+            return;
+        }
+#endif
         for (int stream = 0; stream < streams; ++stream) {
             const size_t base = static_cast<size_t>(stream) * width;
             float squares = 0;
             for (int i = 0; i < width; ++i) {
-                float value = residual[base + i];
+                const float value = residual[base + i];
                 squares += value * value;
             }
-            float scale = 1.0f / std::sqrt(squares / width + epsilon);
-            for (int i = 0; i < width; ++i) {
-                normalized[base + i] = residual[base + i] * scale * gamma[base + i];
-            }
+            apply(base, squares);
         }
     }
 
@@ -322,6 +338,19 @@ struct Model::Impl {
                 : attention(weights, i, mixer.hidden, position, layer.kv);
             combine(residual, attention_output, mixer.inject);
 
+#ifdef TINTERO_SYCL
+            const auto& f = layer.ffn_mixer;
+            if (streams > 1 && f.merged && weights.arch().moe && weights.can_batch()) {
+                auto normalized = weights.mixer_input(residual.size());
+                f.normalize(residual, normalized.data());
+                Vec inject;
+                Vec output = weights.mix_moe(i, f.down, f.up, normalized, width, inject);
+                if (!output.empty()) {
+                    combine(residual, output, inject);
+                    continue;
+                }
+            }
+#endif
             const Mix ffn = layer.ffn_mixer.read(weights, residual);
             combine(residual, weights.arch().moe ? moe(weights, i, ffn.hidden)
                                                  : swiglu_ffn(weights, i, ffn.hidden), ffn.inject);

@@ -272,11 +272,39 @@ struct Weights::Impl {
 
     // Only use after checking every matrix in the chain. A miss could evict
     // a buffer still referenced by an earlier asynchronous projection.
-    void project_cached(const Tensor& t, const DeviceBuffer<float>& src, DeviceBuffer<float>& dst, size_t batch = 1) {
+    const DeviceBuffer<uint8_t>& cached_weights(const Tensor& t) {
         auto entry = index.at(t.data);
         ++hits;
         cache.splice(cache.begin(), cache, entry);
-        project(t, entry->buffer, src, dst, batch);
+        return entry->buffer;
+    }
+
+    void project_cached(const Tensor& t, const DeviceBuffer<float>& src, DeviceBuffer<float>& dst, size_t batch = 1) {
+        project(t, cached_weights(t), src, dst, batch);
+    }
+
+    // One subgroup owns matching Q8 rows from both shared-expert matrices.
+    // Reuse each input and write only the activated product.
+    void shared_swiglu(const Tensor& gate_tensor, const Tensor& up_tensor) {
+        const auto* wg = cached_weights(gate_tensor).data();
+        const auto* wu = cached_weights(up_tensor).data();
+        const auto* x = input->data();
+        auto* y = activated->data();
+        queue->parallel_for(sycl::nd_range<1>(512 * 32, 32),
+                            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const unsigned lane = it.get_local_id(0), row = it.get_group(0);
+            const auto* g = wg + row * (2048 / 32 * 34);
+            const auto* u = wu + row * (2048 / 32 * 34);
+            float gate_sum = 0, up_sum = 0;
+#pragma unroll 8
+            for (unsigned i = lane; i < 2048; i += 32) {
+                gate_sum += unpack<QUANT_Q8_0>(g, i) * x[i];
+                up_sum += unpack<QUANT_Q8_0>(u, i) * x[i];
+            }
+            gate_sum = sycl::reduce_over_group(it.get_sub_group(), gate_sum, sycl::plus<float>());
+            up_sum = sycl::reduce_over_group(it.get_sub_group(), up_sum, sycl::plus<float>());
+            if (!lane) y[row] = (gate_sum / (1.0f + sycl::exp(-gate_sum))) * up_sum;
+        });
     }
 
     ~Impl() {
@@ -528,6 +556,11 @@ std::span<float> Weights::mixer_input(size_t count) {
 // cache. Once both matrices are present the entire chain can run in order.
 bool Weights::mix_streams(const std::string& down, const std::string& up,
                           std::span<const float> x, size_t width, size_t batch, Vec& result, bool keep_hidden) {
+    return mix(down, up, x, width, batch, result, keep_hidden, nullptr);
+}
+
+bool Weights::mix(const std::string& down, const std::string& up, std::span<const float> x,
+                  size_t width, size_t batch, Vec& result, bool keep_hidden, Router* router) {
     if (batch != 1 && (!is_prompt_batch(batch) || !can_batch() || x.size() % batch)) return false;
     if (!impl_->queue || !width || x.empty() || x.size() % width) return false;
     const auto& a = impl_->get(down);
@@ -541,6 +574,13 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
         size_t(a.width) != channels || a.rows != rank + streams || b.rows != channels ||
         !impl_->cached_matrix(a) || !impl_->cached_matrix(b)) return false;
     auto& q = *impl_->queue;
+    const Tensor* gate = nullptr;
+    if (router) {
+        gate = &impl_->get(router->name);
+        if (!keep_hidden || batch != 1 || !impl_->decode_output || !impl_->cached_matrix(*gate) ||
+            gate->info->shape.size() != 2 || size_t(gate->width) != width) return false;
+        router->logits.resize(gate->rows);
+    }
     // Swap scratch roles for resident batches so the mixed hidden
     // vectors land directly in the next projection's input buffer.
     auto& input = keep_hidden ? impl_->output : impl_->input;
@@ -560,6 +600,8 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
     const auto* g = gates->data();
     auto* host = keep_hidden ? nullptr : impl_->decode_target(batch, batch * stride);
     auto* dst = host ? host : output->data();
+    auto* logits = gate ? impl_->decode_target(1, gate->rows + streams) : nullptr;
+    auto* factors = gate ? logits + gate->rows : dst + batch * width;
     try {
         q.memcpy(input->data(), x.data(), x.size() * sizeof(float));
         impl_->project_cached(a, *input, *low, batch);
@@ -568,7 +610,7 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
             const float v = l[id[0]] * mean;
             const float s = 1.0f / (1.0f + sycl::exp(-v));
             if (i < rank) active[t * rank + i] = v * s;
-            else dst[batch * width + t * streams + i - rank] = 2.0f * s;
+            else factors[t * streams + i - rank] = 2.0f * s;
         });
         impl_->project_cached(b, *impl_->activated, *gates, batch);
         q.parallel_for(sycl::range<1>(batch * width), [=](sycl::id<1> id) {
@@ -580,9 +622,15 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
             }
             dst[t * width + col] = sum * mean;
         });
-        // The next router or recurrent projection consumes the hidden
-        // vectors in place. Only injection factors need to reach the CPU.
-        impl_->read_result(result, dst + (keep_hidden ? batch * width : 0), host != nullptr);
+        if (gate) {
+            const auto& w = impl_->cached_weights(*gate);
+            tintero::intel::project(q, gate->info->type, width, {w.data(), w.size()}, *output,
+                                    {logits, gate->rows}, gate->rows, {.subgroup32 = true});
+            impl_->read_result(router->logits, logits, true);
+            std::copy_n(factors, streams, result.data());
+        } else {
+            impl_->read_result(result, keep_hidden ? factors : dst, host != nullptr);
+        }
     } catch (...) {
         q.wait();
         throw;
@@ -672,7 +720,7 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
     const size_t shared_width = sd.width;
     const bool shared = ready(sg, width, shared_width) && ready(su, width, shared_width) &&
                         ready(sd, shared_width, width) && ready(ss, width, 1);
-    if (batch > 1 && !shared) return ExpertBatch::none;
+    if ((batch > 1 || x.resident) && !shared) return ExpertBatch::none;
     if (shared) {
         impl_->reserve(impl_->gate, batch * std::max(width, shared_width));
         impl_->reserve(impl_->up, batch * shared_width);
@@ -687,7 +735,7 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
     tintero::intel::ExpertGroups groups;
     // The in-order queue keeps intermediate activations on device until down is done.
     try {
-        if (batch == 1) q.memcpy(impl_->input->data(), x.host.data(), x.size() * sizeof(float));
+        if (batch == 1 && !x.resident) q.memcpy(impl_->input->data(), x.host.data(), x.size() * sizeof(float));
         // Large prompt route tables and mixture weights exceed the B50's
         // kernel parameter limit. The queue orders both uploads before use.
         if (batch > 1) {
@@ -716,9 +764,14 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
         project(down, impl_->activated, impl_->output);
         const float* logit = nullptr;
         if (shared) {
-            impl_->project_cached(sg, *impl_->input, *impl_->gate, batch);
-            impl_->project_cached(su, *impl_->input, *impl_->up, batch);
-            activate(batch * shared_width, shared_width, false);
+            if (batch == 1 && impl_->subgroup32 && width == 2048 && shared_width == 512 &&
+                sg.info->type == QUANT_Q8_0 && su.info->type == QUANT_Q8_0) {
+                impl_->shared_swiglu(sg, su);
+            } else {
+                impl_->project_cached(sg, *impl_->input, *impl_->gate, batch);
+                impl_->project_cached(su, *impl_->input, *impl_->up, batch);
+                activate(batch * shared_width, shared_width, false);
+            }
             impl_->project_cached(sd, *impl_->activated, *impl_->gate, batch);
             impl_->project_cached(ss, *impl_->input, *impl_->up, batch);
             logit = impl_->up->data();

@@ -68,22 +68,38 @@ void add_scaled(Vec& sum, const Vec& output, float scale) {
 #ifdef TINTERO_SYCL
 Vec Weights::moe_batch(int layer, PromptInput hidden, size_t n) {
     const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
+    Vec logits;
+    if (!is_prompt_batch(n) || !mul_batch(prefix + "gate_inp.weight", hidden, logits)) return {};
+    return routed(prefix, hidden, n, logits);
+}
+
+Vec Weights::mix_moe(int layer, const std::string& down, const std::string& up,
+                     std::span<const float> normalized, size_t width, Vec& inject) {
+    const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
+    Router router{prefix + "gate_inp.weight", {}};
+    if (!mix(down, up, normalized, width, 1, inject, true, &router)) return {};
+    const Vec empty;
+    return routed(prefix, PromptInput(empty, width), 1, router.logits);
+}
+
+Vec Weights::routed(const std::string& prefix, PromptInput hidden, size_t n, const Vec& logits) {
     const auto count = integer(key("expert_used_count"));
-    Vec logits, output;
-    if (count < 1 || count > 8 || !is_prompt_batch(n) ||
-        !mul_batch(prefix + "gate_inp.weight", hidden, logits)) return {};
+    if (count < 1 || count > 8) return {};
+    Vec output;
     // The router leaves hidden in the device input buffer. Only host work
     // may intervene before the gate, up and shared projections consume it.
     const size_t experts = logits.size() / n;
     std::vector<int> ids(n * count);
     Vec scales(n * count);
-    tintero::intel::for_prompt_tokens(n, [&](size_t t) {
+    auto select = [&](size_t t) {
         size_t slot = t * count;
         for (auto e : route(std::span(logits).subspan(t * experts, experts), count)) {
             ids[slot] = e.id;
             scales[slot++] = e.weight;
         }
-    });
+    };
+    if (n == 1) select(0);
+    else tintero::intel::for_prompt_tokens(n, select);
     if (expert_batch(prefix, hidden, ids, scales, output, n) != ExpertBatch::complete) return {};
     return output;
 }
