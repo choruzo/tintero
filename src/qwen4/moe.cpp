@@ -1,8 +1,12 @@
 #include "moe.hpp"
+#ifdef TINTERO_SYCL
+#include "sycl/prompt_parallel.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <span>
 
 namespace qwen4 {
 namespace {
@@ -12,7 +16,7 @@ struct Expert {
     float weight;
 };
 
-std::vector<Expert> route(const Vec& logits, int64_t count) {
+std::vector<Expert> route(std::span<const float> logits, int64_t count) {
     if (count < 1 || static_cast<uint64_t>(count) > logits.size()) {
         throw std::runtime_error("invalid Qwen4 active expert count");
     }
@@ -62,22 +66,25 @@ void add_scaled(Vec& sum, const Vec& output, float scale) {
 } // namespace
 
 #ifdef TINTERO_SYCL
-Vec moe_batch(Weights& weights, int layer, const Vec& hidden, size_t n) {
+Vec Weights::moe_batch(int layer, const Vec& hidden, size_t n) {
     const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
-    const auto count = weights.integer(weights.key("expert_used_count"));
-    Vec logits, scales, output;
-    if (count > 8 || !weights.mul_batch(prefix + "gate_inp.weight", hidden, logits)) return {};
-    std::vector<int> ids;
+    const auto count = integer(key("expert_used_count"));
+    Vec logits, output;
+    if (count < 1 || count > 8 || !is_prompt_batch(n) ||
+        !mul_batch(prefix + "gate_inp.weight", hidden, logits)) return {};
+    // The router leaves hidden in the device input buffer. Only host work
+    // may intervene before the gate, up and shared projections consume it.
     const size_t experts = logits.size() / n;
-    for (size_t t = 0; t < n; ++t) {
-        auto first = logits.begin() + t * experts;
-        for (auto e : route(Vec(first, first + experts), count)) {
-            ids.push_back(e.id);
-            scales.push_back(e.weight);
+    std::vector<int> ids(n * count);
+    Vec scales(n * count);
+    tintero::intel::for_prompt_tokens(n, [&](size_t t) {
+        size_t slot = t * count;
+        for (auto e : route(std::span(logits).subspan(t * experts, experts), count)) {
+            ids[slot] = e.id;
+            scales[slot++] = e.weight;
         }
-    }
-    if (weights.expert_batch(prefix, hidden, ids, scales, output, n) != Weights::ExpertBatch::complete)
-        return {};
+    });
+    if (expert_batch(prefix, hidden, ids, scales, output, n) != ExpertBatch::complete) return {};
     return output;
 }
 #endif

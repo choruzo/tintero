@@ -24,6 +24,9 @@ struct Weights::Impl {
     std::vector<std::unique_ptr<strata::GgufFile>> files;
     std::unordered_map<std::string, Tensor> tensors;
     std::optional<sycl::queue> queue;
+    using HostAllocator = sycl::usm_allocator<float, sycl::usm::alloc::host>;
+    std::optional<std::vector<float, HostAllocator>> mixer_input;
+    Vec mixer_fallback;
     bool subgroup32 = false;
     bool half_attention = false;
     bool xmx = false, xmx8 = false;
@@ -472,10 +475,23 @@ bool Weights::delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
     return true;
 }
 
+// Host normalization writes directly into reusable transfer storage.
+// Only the prompt path needs this buffer. Each mix waits for its upload.
+std::span<float> Weights::mixer_input(size_t count) {
+    auto& buffer = impl_->mixer_input;
+    if (impl_->queue && impl_->queue->get_device().has(sycl::aspect::usm_host_allocations)) {
+        if (!buffer) buffer.emplace(Impl::HostAllocator(*impl_->queue));
+        buffer->resize(count);
+        return *buffer;
+    }
+    impl_->mixer_fallback.resize(count);
+    return impl_->mixer_fallback;
+}
+
 // A cold or partially evicted mixer goes through mul(), which populates the
 // cache. Once both matrices are present the entire chain can run in order.
 bool Weights::mix_streams(const std::string& down, const std::string& up,
-                          const Vec& x, size_t width, size_t batch, Vec& result) {
+                          std::span<const float> x, size_t width, size_t batch, Vec& result) {
     if (batch != 1 && (!is_prompt_batch(batch) || !can_batch() || x.size() % batch)) return false;
     if (!impl_->queue || !width || x.empty() || x.size() % width) return false;
     const auto& a = impl_->get(down);
@@ -513,7 +529,7 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
             const float v = l[id[0]] * mean;
             const float s = 1.0f / (1.0f + sycl::exp(-v));
             if (i < rank) active[t * rank + i] = v * s;
-            else dst[t * stride + width + i - rank] = 2.0f * s;
+            else dst[batch * width + t * streams + i - rank] = 2.0f * s;
         });
         impl_->project_cached(b, *impl_->activated, *gates, batch);
         q.parallel_for(sycl::range<1>(batch * width), [=](sycl::id<1> id) {
@@ -523,7 +539,7 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
                 const size_t i = t * channels + s * width + col;
                 sum += src[i] * (1.0f / (1.0f + sycl::exp(-g[i])));
             }
-            dst[t * stride + col] = sum * mean;
+            dst[t * width + col] = sum * mean;
         });
         q.memcpy(result.data(), dst, result.size() * sizeof(float)).wait_and_throw();
     } catch (...) {
@@ -624,7 +640,7 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
     tintero::intel::ExpertGroups groups;
     // The in-order queue keeps intermediate activations on device until down is done.
     try {
-        q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
+        if (batch == 1) q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
         // Large prompt route tables and mixture weights exceed the B50's
         // kernel parameter limit. The queue orders both uploads before use.
         if (batch > 1) {

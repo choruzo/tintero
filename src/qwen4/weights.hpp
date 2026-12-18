@@ -86,12 +86,16 @@ public:
                          std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch = 1);
     bool delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
                     size_t key_heads, const Vec& decay, const Vec& update, Vec& output);
+    std::span<float> mixer_input(size_t count);
     bool mix_streams(const std::string& down, const std::string& up,
-                     const Vec& x, size_t width, size_t batch, Vec& result);
+                     std::span<const float> x, size_t width, size_t batch, Vec& result);
     bool mul_batch(const std::string& name, const Vec& x, Vec& result);
+    Vec moe_batch(int layer, const Vec& hidden, size_t n);
     enum class ExpertBatch { none, routed, complete };
     ExpertBatch expert_batch(const std::string& prefix, const Vec& x,
-                             const std::vector<int>& ids, const Vec& scales, Vec& output, size_t batch = 1);
+                             const std::vector<int>& ids, const Vec& scales, Vec& output) {
+        return expert_batch(prefix, x, ids, scales, output, 1);
+    }
 #else
     // draft_path: the MTP head or DFlash2 drafter GGUF, or empty. An MTP head's block keeps its
     // name (blk.N after the main blocks) and its other tensors get the prefix "mtp.". A DFlash2
@@ -153,6 +157,11 @@ public:
     const std::vector<std::string>& shard_paths() const;
 
 private:
+#ifdef TINTERO_SYCL
+    // For batch > 1, moe_batch has already uploaded the router input.
+    ExpertBatch expert_batch(const std::string& prefix, const Vec& x,
+                             const std::vector<int>& ids, const Vec& scales, Vec& output, size_t batch);
+#endif
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

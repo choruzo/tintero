@@ -103,26 +103,27 @@ struct Mixer {
     }
 
 #ifdef TINTERO_SYCL
-    std::vector<Mix> read_batch(Weights& weights, const std::vector<Vec>& residuals,
-                                Vec& input, Vec& packed) const {
-        std::vector<Mix> mixes(residuals.size());
-        const size_t channels = size_t(width) * streams;
-        input.resize(channels * residuals.size());
-        tintero::intel::for_prompt_tokens(residuals.size(), [&](size_t t) {
-            normalize(residuals[t], input.data() + t * channels);
-        });
-        if (merged && weights.mix_streams(down, up, input, width, residuals.size(), packed)) {
-            auto it = packed.begin();
-            for (auto& mix : mixes) {
-                mix.hidden.assign(it, it + width);
-                it += width;
-                mix.inject.assign(it, it + streams);
-                it += streams;
+    void read_batch(Weights& weights, const std::vector<Vec>& residuals, Mix& result) const {
+        const size_t n = residuals.size(), channels = size_t(width) * streams;
+        if (merged) {
+            auto input = weights.mixer_input(channels * n);
+            tintero::intel::for_prompt_tokens(n, [&](size_t t) {
+                normalize(residuals[t], input.data() + t * channels);
+            });
+            if (weights.mix_streams(down, up, input, width, n, result.hidden)) {
+                // All hidden vectors precede the per-stream injection factors.
+                result.inject.assign(result.hidden.begin() + n * width, result.hidden.end());
+                result.hidden.resize(n * width);
+                return;
             }
-        } else {
-            for (size_t t = 0; t < residuals.size(); ++t) mixes[t] = read(weights, residuals[t]);
         }
-        return mixes;
+        result.hidden.clear();
+        result.inject.clear();
+        for (const auto& residual : residuals) {
+            auto mix = read(weights, residual);
+            result.hidden.insert(result.hidden.end(), mix.hidden.begin(), mix.hidden.end());
+            result.inject.insert(result.inject.end(), mix.inject.begin(), mix.inject.end());
+        }
     }
 #endif
 
@@ -170,15 +171,15 @@ struct Mixer {
     }
 };
 
-template<class Output>
-void combine(Vec& residual, const Output& output, const Mix& mix) {
-    if (output.size() != mix.hidden.size()) {
+template<class Output, class Factors>
+void combine(Vec& residual, const Output& output, const Factors& factors) {
+    if (output.size() * factors.size() != residual.size()) {
         throw std::runtime_error("unexpected Qwen4 block output width");
     }
-    for (size_t stream = 0; stream < mix.inject.size(); ++stream) {
+    for (size_t stream = 0; stream < factors.size(); ++stream) {
         float* dest = residual.data() + stream * output.size();
         for (size_t i = 0; i < output.size(); ++i) {
-            dest[i] += mix.inject[stream] * output[i];
+            dest[i] += factors[stream] * output[i];
         }
     }
 }
@@ -314,11 +315,11 @@ struct Model::Impl {
             const Vec attention_output = layer.is_recurrent
                 ? recurrent(weights, i, mixer.hidden, layer.recurrence)
                 : attention(weights, i, mixer.hidden, position, layer.kv);
-            combine(residual, attention_output, mixer);
+            combine(residual, attention_output, mixer.inject);
 
             const Mix ffn = layer.ffn_mixer.read(weights, residual);
             combine(residual, weights.arch().moe ? moe(weights, i, ffn.hidden)
-                                                 : swiglu_ffn(weights, i, ffn.hidden), ffn);
+                                                 : swiglu_ffn(weights, i, ffn.hidden), ffn.inject);
             if (streams == 1) dump("blk." + std::to_string(i) + ".out", residual);
         }
         ++position;
@@ -356,8 +357,8 @@ size_t Model::prefill(std::span<const int> tokens) {
     }
     if (size_t(m.context_length - m.position) < n)
         throw std::runtime_error("Qwen4 sequence exceeds model context length");
-    // Reuse the two mixer buffers across all layers of this prompt chunk.
-    Vec normalized, packed;
+    // Reuse the packed mixer output across all layers of this chunk.
+    Mix batch;
     std::vector<Vec> residuals(n);
     for (size_t t = 0; t < n; ++t) residuals[t] = m.embed_token(tokens[t]);
     const auto next_size = std::bit_floor(std::min(tokens.size() - n, Weights::prompt_batch));
@@ -380,29 +381,33 @@ size_t Model::prefill(std::span<const int> tokens) {
                 return prepare_ple(m.weights, *pending, next, true);
             });
         }
-        auto mixes = layer.attention_mixer.read_batch(m.weights, residuals, normalized, packed);
-        auto apply = [&](const std::vector<Mix>& batch, auto project, auto single) {
-            Vec input;
-            input.reserve(n * m.width);
-            for (const auto& mix : batch) input.insert(input.end(), mix.hidden.begin(), mix.hidden.end());
-            Vec outputs = project(input);
-            for (size_t t = 0; t < n; ++t) {
-                if (outputs.empty()) {
-                    combine(residuals[t], single(batch[t].hidden, t), batch[t]);
-                } else {
-                    combine(residuals[t], std::span(outputs).subspan(t * m.width, m.width), batch[t]);
+        auto apply = [&](const Mixer& mixer, auto project, auto single) {
+            mixer.read_batch(m.weights, residuals, batch);
+            Vec outputs = project(batch.hidden);
+            const auto factors = std::span<const float>(batch.inject);
+            if (outputs.empty()) {
+                // Scalar fallback updates the layer state in sequence order.
+                for (size_t t = 0; t < n; ++t) {
+                    const auto h = batch.hidden.begin() + t * m.width;
+                    combine(residuals[t], single(Vec(h, h + m.width), t),
+                            factors.subspan(t * m.streams, m.streams));
                 }
+                return;
             }
+            tintero::intel::for_prompt_tokens(n, [&](size_t t) {
+                combine(residuals[t], std::span(outputs).subspan(t * m.width, m.width),
+                        factors.subspan(t * m.streams, m.streams));
+            });
         };
-        apply(mixes, [&](const Vec& x) {
+        apply(layer.attention_mixer, [&](const Vec& x) {
             return layer.is_recurrent ? recurrent_batch(m.weights, i, x, layer.recurrence, n)
                                       : attention_batch(m.weights, i, x, m.position, layer.kv, n);
         }, [&](const Vec& x, size_t t) {
             return layer.is_recurrent ? recurrent(m.weights, i, x, layer.recurrence)
                                       : attention(m.weights, i, x, m.position + t, layer.kv);
         });
-        apply(layer.ffn_mixer.read_batch(m.weights, residuals, normalized, packed),
-              [&](const Vec& x) { return moe_batch(m.weights, i, x, n); },
+        apply(layer.ffn_mixer,
+              [&](const Vec& x) { return m.weights.moe_batch(i, x, n); },
               [&](const Vec& x, size_t) { return moe(m.weights, i, x); });
     }
     if (pending) pending->prepared = next_inputs.get();
