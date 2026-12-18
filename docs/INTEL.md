@@ -1,7 +1,7 @@
 # Experimental Intel SYCL backend
 
 For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json)
-and [latest prefill measurements](#four-row-dense-prefill-on-the-b50).
+and [latest prefill measurements](#b50-moe-input-reuse-and-shared-expert-tiles).
 The [default resident preset](qwen4/sycl-b50-resident.json) keeps a
 2,048-position context.
 
@@ -47,8 +47,10 @@ Q4_K, Q5_K, Q6_K and IQ4_XS kernels reuse each decoded weight across
 tiles of up to 16 input vectors. On Battlemage G21 with large GRF
 support, Q4_K, Q5_K and IQ4_XS instead share activations across
 four output rows and weights across eight prompt tokens when both
-dimensions are divisible by the tile size. Q8_0, BF16 and F32 use up to eight
-vectors and can reuse each input across four rows. PLE hashes each
+dimensions are divisible by the tile size. On the same device, the
+four-row Q8_0 projection uses up to 16 prompt vectors except for wide
+mixers with 256-lane reductions. Those mixers, BF16 and F32 use up
+to eight vectors. PLE hashes each
 token against its own causal prefix and the history of earlier chunks.
 On Linux the SYCL loader gives the kernel a random-access hint for
 the mapped n-gram table. PLE projects all keys and values in a chunk
@@ -57,7 +59,8 @@ least 16 tokens, the host can prepare one chunk of hashed embeddings
 while the GPU works on later layers. The engine joins this task before
 returning and checks both position and token IDs before reuse.
 Each dot product has its own FP32 accumulator. The router
-selects and weights experts independently per token. For IQ3_XXS, IQ3_S,
+selects and weights experts independently per token. During prefill
+the router and experts share one upload of the hidden vectors. For IQ3_XXS, IQ3_S,
 IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M matrices with up to 256 experts, the
 host groups up to eight slots using the same expert and uploads the
 groups once for the gate, up and down projections. A 32-lane subgroup
@@ -1982,3 +1985,162 @@ After installation, the standard 1,024-token padded benchmark with the
 32K preset gave 260.89 tok/s prefill and 41.16 tok/s decode over
 three warm repetitions. The warm-up and all three repetitions matched
 the saved 48 output IDs.
+
+### B50 MoE input reuse and shared expert tiles
+
+We compared the installed `acb5d121` build with `1f05cc1d` using the
+same [technical inputs](#reproducing-the-document-workload), 32K
+preset and [isolated file procedure](#isolating-file-reads). This is
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS with 13,824 MiB of cache, resident
+experts, XMX attention, greedy sampling, thinking off and 48 outputs.
+Each process starts with the 40-token question alone. Cold refers to
+the first full document after advising away the private n-gram copy.
+Prefill excludes engine startup and processes the whole document on
+each request without KV reuse.
+
+#### Activation transfers and routing
+
+Commit `f7f2ba6e` keeps mixer outputs contiguous in token order with
+the stream injection factors after the hidden vectors. This avoids
+unpacking into one vector per token and packing the same data again
+for the next projection. Host normalization writes into a reusable
+SYCL host USM buffer on devices supporting it. The largest such
+buffer here is 8 MiB for 256 tokens, four streams and 2,048 FP32
+elements per stream.
+
+The MoE router uploads the hidden vectors once. While the device
+input stays in place, the host selects experts independently for
+each token, writing IDs and scales into disjoint slots. Gate, up and
+shared projections then use the same device input. This removes one
+2 MiB upload per MoE layer per full chunk, or 80 MiB for 40 layers.
+On the scalar fallback the layer state still advances in token order.
+The parallel residual updates only run after a complete batch.
+
+Commit `1f05cc1d` uses 4 × 16 Q8_0 tiles on Battlemage G21 with
+large GRFs. The shared experts and other eligible Q8_0 projections
+reuse each weight across twice as many prompt tokens. The wide
+256-lane reductions retain their original tiles. Routed experts
+still use their packed IQ formats and the same FP32 reduction order.
+
+#### Screening experiments
+
+The following measurements used the 1,024-token padded question
+after the standard 41-token warm-up. All 48 output IDs matched the
+reference on each run. The two-run variants were exploratory.
+
+| Variant | Run 1 tok/s | Run 2 tok/s | Run 3 tok/s |
+| --- | ---: | ---: | ---: |
+| Installed control | 258.22 | 258.26 | 258.95 |
+| Fused routed gate, up and activation | 252.90 | 251.45 | |
+| Width-specific 512 and 2,048 channel IQ kernels | 255.90 | 258.72 | |
+| Larger Q8_0 tiles only on wide reductions | 256.94 | 257.53 | |
+| Larger Q8_0 tiles only on four-row projections | 264.46 | 263.91 | |
+| Packed mixer output and parallel residuals | 264.75 | 264.52 | |
+| Transfer and routing changes in `f7f2ba6e` | 267.20 | 266.96 | 264.53 |
+| Combined build `1f05cc1d` | 274.01 | 273.84 | 273.34 |
+
+All 40 layers in this model use matching gate and up quantization
+formats. A fused prototype evaluated two rows from each matrix per
+subgroup and applied the activation before writing the intermediate
+vector. Despite saving traffic it ran slower, so the two projections
+remain separate. Holding the packed mixer, host USM and Q8_0 changes
+fixed, a separate pair without the new routing and input reuse
+reached 270.36 and 270.28 tok/s.
+
+With separate [profiling builds](#profiling-routed-experts), the
+Q8_0 matrices at the shared expert shapes (2,048 × 512 and
+512 × 2,048) fell from a combined 149.24 to 108.61 µs per token.
+This compares two runs each against the archived profile of the
+installed build. Routed IQ kernel time was 938.63 µs per token,
+compared with 922.23 before. Across all profiled projections the
+totals were 2,867.43 and 2,853.36 respectively. These events exclude
+activation transfers, host work and waits between projections.
+The end-to-end gain includes the improved data path around MoE.
+
+#### Long documents
+
+Each length ran twice in independent processes. Each process
+handled the question alone, then two full requests. Both cold 16K
+requests read 566.68 MiB, and both cold 32K requests read 1,051.84
+MiB. All repeats read zero bytes. The table uses length divided by
+median prefill time and reports the median decode throughput for
+the 47 steps after the first output.
+
+| Inputs | Pass | A tok/s | B tok/s | Median tok/s | Median time | Decode tok/s |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | Cold | 256.25 | 255.95 | 256.10 | 63.975 s | 36.64 |
+| 16,384 | Repeat | 256.26 | 256.09 | 256.17 | 63.957 s | 39.09 |
+| 32,721 | Cold | 255.16 | 255.19 | 255.18 | 128.230 s | 37.50 |
+| 32,721 | Repeat | 255.13 | 255.23 | 255.18 | 128.228 s | 39.22 |
+
+We reran the control from cold before and after the candidate trials
+at each length. The control had the same physical read volumes as the
+candidate. Some initial control measurements overlapped low-priority
+prototype compilation on the CPU. The final control ran without
+compilation. Both controls were slower than every candidate trial at
+the same length.
+
+| Inputs | Control A tok/s | Control B tok/s | Control median tok/s | Candidate cold tok/s | Speedup | Time saved |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 244.40 | 243.03 | 243.71 | 256.10 | +5.08% | 3.25 s |
+| 32,721 | 239.68 | 242.35 | 241.01 | 255.18 | +5.88% | 7.54 s |
+
+All eight full requests exceeded 250 input tok/s and reproduced the
+384 archived output IDs. An earlier screening run at 32,721 inputs
+gave 255.77 tok/s with 1,057.19 MiB read. We excluded it from the
+paired measurements.
+
+Each pair recorded 521 cache misses and retained all 1,907,236,864
+bytes staged. Peak sampled VRAM was 14.27 GiB. All 737 interior
+one-second samples indicated PL2. Median frequency was 1,933 MHz,
+and each request averaged 70.00 W. Package and VRAM temperatures
+peaked at 69 and 66 °C, with no thermal or PROCHOT events.
+
+#### Numerical checks and sustained generation
+
+The CPU suite passed 3/3 tests and the GPU suite passed 4/4 both
+with and without oneTBB. The checker compares a 36-row Q8_0 fixture
+against separate projections for batch sizes 4 through 256 and keeps
+the 37-row fallback case. Both FP16 and both INT8 XMX checks passed.
+The 770-token XMX fixture had a maximum absolute error of 0.000273
+against the scalar model.
+
+The 20/32, 2,048/48 and 4,096/48 full-model dumps matched all
+31,784,960 reference FP32 logits byte for byte. The build without
+oneTBB also matched the 4,096-input dump. The existing cache-state
+difference on the synthetic 4,096-input server workload remains.
+Both builds changed at output token 30 on the second request and
+agreed on all 48 IDs when comparing corresponding passes. First and
+second prefill rates were 253.17 and 256.10 on the control, 266.63
+and 269.83 tok/s on the candidate.
+
+The 41- and 256-token prompts reproduced their 48 output IDs with
+median decode rates of 41.76 and 41.64 tok/s. The latter reached
+236.50 tok/s prefill. The 62-token list request gave 41.496, 41.454
+and 41.446 decode tok/s across three warm 512-output trials.
+
+| Padded list with 16,384 inputs and 512 outputs | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| Candidate first run | 268.17 | 37.48 |
+| Control in consecutive comparison | 254.49 | 39.36 |
+| Candidate in consecutive comparison | 265.86 | 39.03 |
+
+Every list generation matched the 512 saved IDs. In the consecutive
+comparison prefill improved by 4.5% and decode was 0.8% slower.
+The two longer candidate trials show more decode variation than
+the difference in this comparison. The document results describe
+prefill for the measured corpus, with the model already loaded.
+They do not establish an absolute device limit.
+
+The engine SHA-256 is
+`1120b5761a350774ea0500dbe7289f841ba92b3381f2f625664d165de76571a2`.
+The previous engine and checker are in
+`benchmarks/b50-moe-acb5d121/base-build/` on the Intel host.
+The parent directory contains the raw measurements, scripts,
+output IDs and source backup. We checked the temporary n-gram
+copy against the original using SHA-256.
+
+After installation the 1,024-token padded question with the 32K
+preset reached 274.29 tok/s prefill and 41.24 tok/s decode over
+three warm repetitions. The warm-up and all timed outputs matched
+the 48 archived IDs. We removed the private n-gram copy.
