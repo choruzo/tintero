@@ -203,6 +203,12 @@ struct Weights::Impl {
         if (!buffer || buffer->size() < count) buffer.emplace(*queue, count);
     }
 
+    void prepare_input(PromptInput x) {
+        if (!x.resident) reserve(input, x.size());
+        else if (!input || input->size() < x.size())
+            throw std::logic_error("Invalid resident mixer input size");
+    }
+
     // A chain must fit even on a cold cache. Touch every matrix in order
     // before submitting any work, so that later misses cannot evict its inputs.
     bool fits(std::initializer_list<const Tensor*> chain) const {
@@ -377,7 +383,7 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
     return true;
 }
 
-bool Weights::recurrent_block(const std::string& prefix, const Vec& x,
+bool Weights::recurrent_block(const std::string& prefix, PromptInput x,
                               size_t key_heads, size_t heads, float eps,
                               std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch) {
     constexpr size_t dim = SyclDeltaState::dim;
@@ -414,14 +420,14 @@ bool Weights::recurrent_block(const std::string& prefix, const Vec& x,
     const auto& wq = impl_->matrix(qkv.data, qkv.total_bytes);
     const auto& wb = impl_->matrix(ba.data, ba.total_bytes);
     const auto& wo = impl_->matrix(out.data, out.total_bytes);
-    impl_->reserve(impl_->input, x.size());
+    impl_->prepare_input(x);
     impl_->reserve(impl_->gate, batch * qkv.rows);
     impl_->reserve(impl_->up, batch * ba.rows);
     impl_->reserve(impl_->activated, batch * width);
     impl_->reserve(impl_->output, batch > 1 ? std::max(x.size(), batch * channels) : x.size());
     output.resize(x.size());
     try {
-        q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
+        if (!x.resident) q.copy(x.host.data(), impl_->input->data(), x.size());
         impl_->project(qkv, wq, *impl_->input, *impl_->gate, batch);
         impl_->project(ba, wb, *impl_->input, *impl_->up, batch);
         if (batch > 1) {
@@ -491,7 +497,7 @@ std::span<float> Weights::mixer_input(size_t count) {
 // A cold or partially evicted mixer goes through mul(), which populates the
 // cache. Once both matrices are present the entire chain can run in order.
 bool Weights::mix_streams(const std::string& down, const std::string& up,
-                          std::span<const float> x, size_t width, size_t batch, Vec& result) {
+                          std::span<const float> x, size_t width, size_t batch, Vec& result, bool keep_hidden) {
     if (batch != 1 && (!is_prompt_batch(batch) || !can_batch() || x.size() % batch)) return false;
     if (!impl_->queue || !width || x.empty() || x.size() % width) return false;
     const auto& a = impl_->get(down);
@@ -505,16 +511,18 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
         size_t(a.width) != channels || a.rows != rank + streams || b.rows != channels ||
         !impl_->cached_matrix(a) || !impl_->cached_matrix(b)) return false;
     auto& q = *impl_->queue;
-    auto& input = impl_->input;
+    // Swap scratch roles for resident batches so the mixed hidden
+    // vectors land directly in the next projection's input buffer.
+    auto& input = keep_hidden ? impl_->output : impl_->input;
     auto& low = impl_->gate;
     auto& gates = impl_->up;
-    auto& output = impl_->output;
+    auto& output = keep_hidden ? impl_->input : impl_->output;
     impl_->reserve(input, x.size());
     impl_->reserve(low, batch * a.rows);
     impl_->reserve(impl_->activated, batch * rank);
     impl_->reserve(gates, x.size());
     impl_->reserve(output, batch * stride);
-    result.resize(batch * stride);
+    result.resize(batch * (keep_hidden ? streams : stride));
     const float mean = 1.0f / streams;
     const auto* src = input->data();
     auto* l = low->data();
@@ -541,7 +549,9 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
             }
             dst[t * width + col] = sum * mean;
         });
-        q.memcpy(result.data(), dst, result.size() * sizeof(float)).wait_and_throw();
+        // The next router or recurrent projection consumes the hidden
+        // vectors in place. Only injection factors need to reach the CPU.
+        q.copy(dst + (keep_hidden ? batch * width : 0), result.data(), result.size()).wait_and_throw();
     } catch (...) {
         q.wait();
         throw;
@@ -549,7 +559,13 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
     return true;
 }
 
-bool Weights::mul_batch(const std::string& name, const Vec& x, Vec& result) {
+void Weights::download_mixer(Vec& hidden, size_t count) {
+    if (!impl_->input || count > impl_->input->size()) throw std::logic_error("Invalid mixer input size");
+    hidden.resize(count);
+    impl_->queue->copy(impl_->input->data(), hidden.data(), count).wait_and_throw();
+}
+
+bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result) {
     const auto& matrix = impl_->get(name);
     const size_t batch = x.size() / matrix.width;
     if (!is_prompt_batch(batch) || x.size() % matrix.width || !can_batch() || !impl_->fits({&matrix}))
@@ -559,10 +575,10 @@ bool Weights::mul_batch(const std::string& name, const Vec& x, Vec& result) {
     const auto& weights = impl_->matrix(matrix.data, matrix.total_bytes);
     auto& q = *impl_->queue;
     result.resize(batch * matrix.rows);
-    impl_->reserve(impl_->input, x.size());
+    impl_->prepare_input(x);
     impl_->reserve(impl_->output, result.size());
     try {
-        q.copy(x.data(), impl_->input->data(), x.size());
+        if (!x.resident) q.copy(x.host.data(), impl_->input->data(), x.size());
         impl_->project(matrix, weights, *impl_->input, *impl_->output, batch);
         q.copy(impl_->output->data(), result.data(), result.size()).wait_and_throw();
     } catch (...) {
@@ -572,7 +588,7 @@ bool Weights::mul_batch(const std::string& name, const Vec& x, Vec& result) {
     return true;
 }
 
-Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec& x,
+Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInput x,
                                            const std::vector<int>& ids, const Vec& scales, Vec& output, size_t batch) {
     using tintero::intel::Routes;
     Routes routes;
@@ -607,7 +623,7 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
     if (scales.size() != ids.size()) throw std::runtime_error("Invalid routing scales");
     const size_t count = hidden * routes.count;
     output.resize(x.size());
-    impl_->reserve(impl_->input, x.size());
+    impl_->prepare_input(x);
     impl_->reserve(impl_->output, width * routes.count);
     impl_->reserve(impl_->gate, gate_rows * routes.count);
     if (!fused) impl_->reserve(impl_->up, count);
@@ -640,7 +656,7 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, const Vec&
     tintero::intel::ExpertGroups groups;
     // The in-order queue keeps intermediate activations on device until down is done.
     try {
-        if (batch == 1) q.memcpy(impl_->input->data(), x.data(), x.size() * sizeof(float));
+        if (batch == 1) q.memcpy(impl_->input->data(), x.host.data(), x.size() * sizeof(float));
         // Large prompt route tables and mixture weights exceed the B50's
         // kernel parameter limit. The queue orders both uploads before use.
         if (batch > 1) {

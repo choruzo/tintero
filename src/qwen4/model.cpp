@@ -103,18 +103,22 @@ struct Mixer {
     }
 
 #ifdef TINTERO_SYCL
-    void read_batch(Weights& weights, const std::vector<Vec>& residuals, Mix& result) const {
+    bool read_batch(Weights& weights, const std::vector<Vec>& residuals, Mix& result, bool keep_hidden) const {
         const size_t n = residuals.size(), channels = size_t(width) * streams;
         if (merged) {
             auto input = weights.mixer_input(channels * n);
             tintero::intel::for_prompt_tokens(n, [&](size_t t) {
                 normalize(residuals[t], input.data() + t * channels);
             });
-            if (weights.mix_streams(down, up, input, width, n, result.hidden)) {
+            if (weights.mix_streams(down, up, input, width, n, keep_hidden ? result.inject : result.hidden, keep_hidden)) {
+                if (keep_hidden) {
+                    result.hidden.clear();
+                    return true;
+                }
                 // All hidden vectors precede the per-stream injection factors.
                 result.inject.assign(result.hidden.begin() + n * width, result.hidden.end());
                 result.hidden.resize(n * width);
-                return;
+                return false;
             }
         }
         result.hidden.clear();
@@ -124,6 +128,7 @@ struct Mixer {
             result.hidden.insert(result.hidden.end(), mix.hidden.begin(), mix.hidden.end());
             result.inject.insert(result.inject.end(), mix.inject.begin(), mix.inject.end());
         }
+        return false;
     }
 #endif
 
@@ -381,11 +386,12 @@ size_t Model::prefill(std::span<const int> tokens) {
                 return prepare_ple(m.weights, *pending, next, true);
             });
         }
-        auto apply = [&](const Mixer& mixer, auto project, auto single) {
-            mixer.read_batch(m.weights, residuals, batch);
-            Vec outputs = project(batch.hidden);
+        auto apply = [&](const Mixer& mixer, bool keep_hidden, auto project, auto single) {
+            const bool resident = mixer.read_batch(m.weights, residuals, batch, keep_hidden);
+            Vec outputs = project(Weights::PromptInput(batch.hidden, resident ? n * m.width : 0));
             const auto factors = std::span<const float>(batch.inject);
             if (outputs.empty()) {
+                if (resident) m.weights.download_mixer(batch.hidden, n * m.width);
                 // Scalar fallback updates the layer state in sequence order.
                 for (size_t t = 0; t < n; ++t) {
                     const auto h = batch.hidden.begin() + t * m.width;
@@ -399,15 +405,15 @@ size_t Model::prefill(std::span<const int> tokens) {
                         factors.subspan(t * m.streams, m.streams));
             });
         };
-        apply(layer.attention_mixer, [&](const Vec& x) {
+        apply(layer.attention_mixer, layer.is_recurrent, [&](Weights::PromptInput x) {
             return layer.is_recurrent ? recurrent_batch(m.weights, i, x, layer.recurrence, n)
-                                      : attention_batch(m.weights, i, x, m.position, layer.kv, n);
+                                      : attention_batch(m.weights, i, x.host, m.position, layer.kv, n);
         }, [&](const Vec& x, size_t t) {
             return layer.is_recurrent ? recurrent(m.weights, i, x, layer.recurrence)
                                       : attention(m.weights, i, x, m.position + t, layer.kv);
         });
-        apply(layer.ffn_mixer,
-              [&](const Vec& x) { return m.weights.moe_batch(i, x, n); },
+        apply(layer.ffn_mixer, true,
+              [&](Weights::PromptInput x) { return m.weights.moe_batch(i, x, n); },
               [&](const Vec& x, size_t) { return moe(m.weights, i, x); });
     }
     if (pending) pending->prepared = next_inputs.get();

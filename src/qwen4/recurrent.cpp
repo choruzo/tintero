@@ -95,7 +95,7 @@ void l2_normalize(float* x, size_t size, float eps) {
 } // namespace
 
 #ifdef TINTERO_SYCL
-Vec recurrent_batch(Weights& weights, int layer, const Vec& input, RecurrentState& state, size_t n) {
+Vec recurrent_batch(Weights& weights, int layer, Weights::PromptInput input, RecurrentState& state, size_t n) {
     // The initial single step has already checked the model dimensions.
     if (!state.device_memory || weights.arch().silu_recurrent_gate ||
         ssm_size(weights, "state_size") != 128 || ssm_size(weights, "conv_kernel") != 4) return {};

@@ -81,16 +81,27 @@ public:
     bool attention_block(const std::string& prefix, const Vec& x,
                          std::span<const std::vector<int>> selections, AttentionState& state, Vec& output,
                          const std::function<void()>& prepare_selections = {});
-    bool recurrent_block(const std::string& prefix, const Vec& x,
+    // A resident prompt input borrows the mixer's device output until
+    // the next projection. A scalar fallback can still download it.
+    struct PromptInput {
+        const Vec& host;
+        size_t resident = 0;
+        PromptInput(const Vec& v, size_t count = 0) : host(v), resident(count) {}
+        size_t size() const { return resident ? resident : host.size(); }
+    };
+    void download_mixer(Vec& hidden, size_t count);
+    bool recurrent_block(const std::string& prefix, PromptInput x,
                          size_t key_heads, size_t heads, float eps,
                          std::shared_ptr<SyclDeltaState>& state, Vec& output, size_t batch = 1);
     bool delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
                     size_t key_heads, const Vec& decay, const Vec& update, Vec& output);
     std::span<float> mixer_input(size_t count);
+    // With keep_hidden, result contains only the injection factors.
+    // The following batched projection borrows the device input buffer.
     bool mix_streams(const std::string& down, const std::string& up,
-                     std::span<const float> x, size_t width, size_t batch, Vec& result);
-    bool mul_batch(const std::string& name, const Vec& x, Vec& result);
-    Vec moe_batch(int layer, const Vec& hidden, size_t n);
+                     std::span<const float> x, size_t width, size_t batch, Vec& result, bool keep_hidden = false);
+    bool mul_batch(const std::string& name, PromptInput x, Vec& result);
+    Vec moe_batch(int layer, PromptInput hidden, size_t n);
     enum class ExpertBatch { none, routed, complete };
     ExpertBatch expert_batch(const std::string& prefix, const Vec& x,
                              const std::vector<int>& ids, const Vec& scales, Vec& output) {
@@ -159,7 +170,7 @@ public:
 private:
 #ifdef TINTERO_SYCL
     // For batch > 1, moe_batch has already uploaded the router input.
-    ExpertBatch expert_batch(const std::string& prefix, const Vec& x,
+    ExpertBatch expert_batch(const std::string& prefix, PromptInput x,
                              const std::vector<int>& ids, const Vec& scales, Vec& output, size_t batch);
 #endif
     struct Impl;

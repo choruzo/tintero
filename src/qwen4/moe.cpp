@@ -66,7 +66,7 @@ void add_scaled(Vec& sum, const Vec& output, float scale) {
 } // namespace
 
 #ifdef TINTERO_SYCL
-Vec Weights::moe_batch(int layer, const Vec& hidden, size_t n) {
+Vec Weights::moe_batch(int layer, PromptInput hidden, size_t n) {
     const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
     const auto count = integer(key("expert_used_count"));
     Vec logits, output;
