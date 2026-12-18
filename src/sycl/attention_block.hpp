@@ -92,33 +92,51 @@ struct SyclAttentionState {
 
         constexpr size_t lanes = 32;
         if (subgroup32 && (heads / kv_heads) % 4 == 0 && pitch >= 256) {
-            // Each lane loads eight channels of one key and reuses them
-            // across neighbouring queries belonging to the same KV head.
-            auto score = [&]<size_t shared>() {
-                q.parallel_for(sycl::nd_range<2>({batch, heads / shared * pitch * lanes}, {1, lanes}),
-                               [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
-                    const size_t token = it.get_group(0), index = it.get_group(1), lane = it.get_local_id(1);
-                    const size_t h = index / pitch * shared, j = index % pitch;
-                    if (j >= length(token)) return;
-                    const size_t pos = ids ? size_t(ids[token * pitch + j]) : j;
-                    const auto* key = kv + 2 * pos * width + h / (heads / kv_heads) * dim;
-                    float dots[shared] = {};
+            // Reuse a key across query heads and each query across
+            // consecutive selections. Preserve each lane's channel order.
+            auto score = [&]<size_t shared, size_t keys>() {
+                const size_t tiles = (pitch + keys - 1) / keys;
+                q.parallel_for(sycl::nd_range<3>({batch, heads / shared, tiles * lanes}, {1, 1, lanes}),
+                               [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+                    const size_t token = it.get_group(0), h = it.get_group(1) * shared;
+                    const size_t lane = it.get_local_id(2), j = it.get_group(2) * keys;
+                    const size_t visible = length(token);
+                    if (j >= visible) return;
+                    const auto* base = kv + h / (heads / kv_heads) * dim;
+                    const sycl::half* rows[keys];
+#pragma unroll
+                    for (size_t r = 0; r < keys; ++r) {
+                        // Repeat the first valid key in an incomplete tile.
+                        const size_t index = j + r < visible ? j + r : j;
+                        const size_t pos = ids ? size_t(ids[token * pitch + index]) : index;
+                        rows[r] = base + 2 * pos * width;
+                    }
+                    float dots[keys][shared] = {};
 #pragma unroll
                     for (size_t i = lane; i < dim; i += lanes) {
-                        const float value = float(key[i]);
+                        float values[keys];
 #pragma unroll
-                        for (size_t t = 0; t < shared; ++t)
-                            dots[t] += work[token * hidden + (h + t) * dim + i] * value;
+                        for (size_t r = 0; r < keys; ++r) values[r] = float(rows[r][i]);
+#pragma unroll
+                        for (size_t t = 0; t < shared; ++t) {
+                            const float query = work[token * hidden + (h + t) * dim + i];
+#pragma unroll
+                            for (size_t r = 0; r < keys; ++r) dots[r][t] += query * values[r];
+                        }
                     }
 #pragma unroll
                     for (size_t t = 0; t < shared; ++t) {
-                        float dot = sycl::reduce_over_group(it.get_sub_group(), dots[t], sycl::plus<float>());
-                        if (!lane) scores[(token * heads + h + t) * pitch + j] = dot * (1.0f / 16.0f);
+#pragma unroll
+                        for (size_t r = 0; r < keys; ++r) {
+                            float dot = sycl::reduce_over_group(it.get_sub_group(), dots[r][t], sycl::plus<float>());
+                            if (!lane && j + r < visible)
+                                scores[(token * heads + h + t) * pitch + j + r] = dot * (1.0f / 16.0f);
+                        }
                     }
                 });
             };
-            if (batch > 1 && (heads / kv_heads) % 8 == 0) score.template operator()<8>();
-            else score.template operator()<4>();
+            if (batch > 1 && (heads / kv_heads) % 8 == 0) score.template operator()<8, 4>();
+            else score.template operator()<4, 1>();
         } else {
             q.parallel_for(sycl::nd_range<2>({batch, heads * pitch * lanes}, {1, lanes}), [=](sycl::nd_item<2> it) {
                 const size_t token = it.get_group(0), index = it.get_group(1), lane = it.get_local_id(1);
