@@ -29,6 +29,7 @@ struct Weights::Impl {
     std::optional<std::vector<float, HostAllocator>> mixer_input;
     Vec mixer_fallback;
     std::optional<std::vector<float, HostAllocator>> decode_output;
+    std::optional<DeviceBuffer<float>> shared_logit;
     bool subgroup32 = false;
     bool half_attention = false;
     bool xmx = false, xmx8 = false;
@@ -282,6 +283,26 @@ struct Weights::Impl {
 
     void project_cached(const Tensor& t, const DeviceBuffer<float>& src, DeviceBuffer<float>& dst, size_t batch = 1) {
         project(t, cached_weights(t), src, dst, batch);
+    }
+
+    // Append the shared expert gate to the router projection. Only the
+    // routed scores cross PCIe. The extra row stays on the device until
+    // the final mixture consumes it, with fixed_dot's exact reduction.
+    void project_router(const uint8_t* weights, const uint8_t* shared, const float* x, float* scores) {
+        auto* scalar = shared_logit->data();
+        queue->parallel_for(sycl::nd_range<1>(257 * 256, 256),
+                            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const unsigned lane = it.get_local_id(0), row = it.get_group(0);
+            const auto* p = row == 256 ? shared : weights + row * 2048 * sizeof(float);
+            float sum = 0;
+#pragma unroll 8
+            for (unsigned j = lane; j < 2048; j += 256) sum += unpack<QUANT_F32>(p, j) * x[j];
+            const float dot = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+            if (!lane) {
+                if (row == 256) *scalar = dot;
+                else scores[row] = dot;
+            }
+        });
     }
 
     // One subgroup owns matching Q8 rows from both shared-expert matrices.
@@ -577,11 +598,21 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
         !impl_->cached_matrix(a) || !impl_->cached_matrix(b)) return false;
     auto& q = *impl_->queue;
     const Tensor* gate = nullptr;
+    const Tensor* shared = nullptr;
     if (router) {
         gate = &impl_->get(router->name);
         if (!keep_hidden || batch != 1 || !impl_->decode_output || !impl_->cached_matrix(*gate) ||
             gate->info->shape.size() != 2 || size_t(gate->width) != width) return false;
         router->logits.resize(gate->rows);
+        if (width == 2048 && gate->rows == 256 && gate->info->type == QUANT_F32 &&
+            impl_->half_attention && has(router->shared_name)) {
+            const auto& t = impl_->get(router->shared_name);
+            if (t.info->type == QUANT_F32 && t.info->shape.size() <= 2 && t.width == 2048 &&
+                t.rows == 1 && impl_->cached_matrix(t)) {
+                if (!impl_->shared_logit) impl_->shared_logit.emplace(q, 1);
+                shared = &t;
+            }
+        }
     }
     // Swap scratch roles for resident batches so the mixed hidden
     // vectors land directly in the next projection's input buffer.
@@ -627,8 +658,13 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
         if (deferred_factors) return true;
         if (gate) {
             const auto& w = impl_->cached_weights(*gate);
-            tintero::intel::project(q, gate->info->type, width, {w.data(), w.size()}, *output,
-                                    {logits, gate->rows}, gate->rows, {.subgroup32 = true});
+            if (shared) {
+                impl_->project_router(w.data(), impl_->cached_weights(*shared).data(), dst, logits);
+                router->shared_logit = impl_->shared_logit->data();
+            } else {
+                tintero::intel::project(q, gate->info->type, width, {w.data(), w.size()}, *output,
+                                        {logits, gate->rows}, gate->rows, {.subgroup32 = true});
+            }
             impl_->read_result(router->logits, logits, true);
             std::copy_n(factors, streams, result.data());
         } else {
@@ -706,7 +742,8 @@ bool Weights::mul_batch(const std::string& name, PromptInput x, Vec& result) {
 }
 
 Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInput x,
-                                           const std::vector<int>& ids, const Vec& scales, Vec& output, size_t batch) {
+                                           const std::vector<int>& ids, const Vec& scales, Vec& output,
+                                           size_t batch, const float* shared_logit) {
     using tintero::intel::Routes;
     Routes routes;
     if (impl_->resident.empty() || ids.size() > routes.ids.size() || ids.empty() ||
@@ -811,8 +848,12 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
                 activate(batch * shared_width, shared_width, false);
             }
             impl_->project_cached(sd, *impl_->activated, *impl_->gate, batch);
-            impl_->project_cached(ss, *impl_->input, *impl_->up, batch);
-            logit = impl_->up->data();
+            if (shared_logit) {
+                logit = shared_logit;
+            } else {
+                impl_->project_cached(ss, *impl_->input, *impl_->up, batch);
+                logit = impl_->up->data();
+            }
         }
         // Batched sums reuse the now-dead input. Decode can write to host USM.
         const auto* routed = impl_->output->data();

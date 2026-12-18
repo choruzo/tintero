@@ -76,13 +76,14 @@ Vec Weights::moe_batch(int layer, PromptInput hidden, size_t n) {
 Vec Weights::mix_moe(int layer, const std::string& down, const std::string& up,
                      std::span<const float> normalized, size_t width, Vec& inject) {
     const std::string prefix = "blk." + std::to_string(layer) + ".ffn_";
-    Router router{prefix + "gate_inp.weight", {}};
+    Router router{prefix + "gate_inp.weight", prefix + "gate_inp_shexp.weight", {}};
     if (!mix(down, up, normalized, width, 1, inject, true, &router)) return {};
     const Vec empty;
-    return routed(prefix, PromptInput(empty, width), 1, router.logits);
+    return routed(prefix, PromptInput(empty, width), 1, router.logits, router.shared_logit);
 }
 
-Vec Weights::routed(const std::string& prefix, PromptInput hidden, size_t n, const Vec& logits) {
+Vec Weights::routed(const std::string& prefix, PromptInput hidden, size_t n, const Vec& logits,
+                    const float* shared_logit) {
     const auto count = integer(key("expert_used_count"));
     if (count < 1 || count > 8) return {};
     Vec output;
@@ -100,7 +101,7 @@ Vec Weights::routed(const std::string& prefix, PromptInput hidden, size_t n, con
     };
     if (n == 1) select(0);
     else tintero::intel::for_prompt_tokens(n, select);
-    if (expert_batch(prefix, hidden, ids, scales, output, n) != ExpertBatch::complete) return {};
+    if (expert_batch(prefix, hidden, ids, scales, output, n, shared_logit) != ExpertBatch::complete) return {};
     return output;
 }
 #endif

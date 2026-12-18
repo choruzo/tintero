@@ -176,16 +176,19 @@ private:
     // A cached single-token router can consume the hidden vector before
     // the mixer synchronizes, returning its logits and the injection factors.
     struct Router {
-        std::string name;
+        std::string name, shared_name;
         Vec logits;
+        const float* shared_logit = nullptr;
     };
     bool mix(const std::string& down, const std::string& up, std::span<const float> x,
              size_t width, size_t batch, Vec& result, bool keep_hidden, Router* router,
              float* deferred_factors = nullptr);
-    Vec routed(const std::string& prefix, PromptInput hidden, size_t n, const Vec& logits);
+    Vec routed(const std::string& prefix, PromptInput hidden, size_t n, const Vec& logits,
+               const float* shared_logit = nullptr);
     // Batched or resident input has already been uploaded by the router.
     ExpertBatch expert_batch(const std::string& prefix, PromptInput x,
-                             const std::vector<int>& ids, const Vec& scales, Vec& output, size_t batch);
+                             const std::vector<int>& ids, const Vec& scales, Vec& output, size_t batch,
+                             const float* shared_logit = nullptr);
 #endif
     struct Impl;
     std::unique_ptr<Impl> impl_;
