@@ -1,7 +1,7 @@
 # Experimental Intel SYCL backend
 
 For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json)
-and [latest prefill measurements](#b50-moe-input-reuse-and-shared-expert-tiles).
+and [latest prefill measurements](#b50-grouped-iq-loads-and-device-resident-mixer-outputs).
 The [default resident preset](qwen4/sycl-b50-resident.json) keeps a
 2,048-position context.
 
@@ -2206,3 +2206,137 @@ the 20/32 and 2,048/48 checks matched byte for byte. Three warm
 The first cold 32,721-input document took 122.103 s (267.98 tok/s),
 with 1,051.84 MiB read and all 48 output IDs matching. The two
 installed controls took 128.543 and 128.500 seconds.
+
+### B50 grouped IQ loads and device-resident mixer outputs
+
+These results use the 32K preset, 13,824 MiB cache, resident experts,
+XMX attention, greedy sampling and thinking off. We kept both
+Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS shards and the stock 70 W setting.
+
+#### IQ and mixer comparisons
+
+Commit `bdf04da6` checks the device input address before telling the
+compiler that each grouped IQ activation load is 32-byte aligned.
+The input width is a multiple of 256 floats. Each lane advances by
+eight floats and reads one float8 through memcpy. Unaligned inputs
+can use the generic path. The quantization tables and channel order
+are unchanged. Commit `2a4d0cbd` specializes the Q8_0 mixer for its
+256 input channels and keeps the general path for other ranks.
+
+We timed three warm 1,024-token padded questions per build with event
+profiling disabled. All nine requests reproduced the 48 reference IDs.
+The last row used a prototype with the same fixed rank and stride.
+
+| Build | Run 1 tok/s | Run 2 tok/s | Run 3 tok/s | Median tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Router, wide mixers and Q6_K | 285.72 | 286.10 | 286.31 | 286.10 |
+| Also align grouped IQ reads | 288.12 | 288.34 | 288.10 | 288.12 |
+| Also specialize the Q8_0 mixer rank | 290.91 | 291.64 | 291.48 | 291.48 |
+
+Ten- and twelve-slot IQ groups took 936.64 and 940.68 µs per input
+in the profiling builds. We kept eight slots. Splitting the float8
+loads in half took 1,006.80 µs. Disabling large GRFs for the routed
+kernel dropped instrumented prefill to 106.76 tok/s. Compacting
+intermediate activations in expert order and restoring router order
+at the down projection also failed to improve throughput.
+
+#### Mixer transfers and causal attention
+
+Commit `12b07c3c` tiles four key positions by eight query heads during
+grouped prefill. The final partial tile reads a valid key for unused
+lanes and only writes visible positions. Scores still accumulate in
+FP32. The two FP16 probability terms for XMX remain unchanged.
+
+Commit `df7dcb8c` swaps the roles of the mixer scratch buffers before
+recurrent and MoE layers. The hidden vectors land directly in the
+next projection's device input. The CPU still receives the injection
+factors. If the batch cannot run, the scalar fallback downloads the
+hidden vectors before processing the tokens in order. With 30
+recurrent and 40 MoE blocks this saves 70 round trips of 2 MiB per
+full chunk, or 280 MiB of combined transfers. Attention layers with
+a host indexer still receive the full mixed vectors.
+
+The screening runs below each used a fresh engine, a 41-token warm-up
+and a 4,096-token padded question with 48 greedy outputs. All outputs
+matched the reference for that cache state.
+
+| Variant | Prefill tok/s |
+| --- | ---: |
+| Aligned IQ and fixed mixer rank | 289.05 |
+| Also keep hidden vectors on the device | 292.10 |
+| Also tile four keys, with host hidden vectors | 294.57 |
+| Both changes | 298.72 |
+
+#### Validation of `df7dcb8c`
+
+The SYCL CPU suite passed 3/3 tests and the GPU suite passed 4/4.
+Both FP16 and both INT8 XMX shapes passed. The 770-token XMX
+case with eight heads per KV head and three full chunks had maximum
+absolute error 0.000273 against the scalar model. The 20/32,
+2,048/48 and 4,096/48 full-model dumps reproduced all 31,784,960
+finite reference FP32 logits byte for byte.
+
+The synthetic 4,096-token server case still changes at output 30
+between the first and second requests in both engines. All 48 IDs
+agreed when comparing corresponding passes. The control reached
+266.62 and 269.45 tok/s, the candidate 292.85 and 297.15 tok/s.
+
+On the 2,048-position preset, the 41- and 256-token prompts matched
+all 48 IDs with median decode rates of 41.65 and 41.55 tok/s. The
+256-token prompt reached 252.15 tok/s prefill. The 62-token list
+request matched the 512 reference IDs and reached a median 41.39
+decode tok/s across three warm runs. With that request padded to
+16,384 tokens on the 32K preset, prefill took 55.229 s (296.65 tok/s)
+and decode reached 37.35 tok/s with all 512 IDs matching. The padded
+input has fewer distinct n-grams than the technical documents below.
+
+#### Technical documents in cold and warm runs
+
+We repeated the [isolated file test](#isolating-file-reads) twice
+per length on the control (`b4b727b4`) and twice on `df7dcb8c`.
+Each fresh engine first handled the 40-token question alone. We
+excluded model loading and the warm-up from prefill. Cold means the
+first document after evicting only the private n-gram file from the
+page cache. The candidate then processed the entire document again
+without KV reuse. Reads were 566.68 and 1,051.84 MiB for the cold
+documents and zero for the warm repeats. The 32K test reserves room
+for the 48 outputs in a 32,768-position context.
+
+Rates below divide input tokens by the median elapsed time of the
+two runs. The speedup compares cold requests.
+
+| Input tokens | Control cold tok/s | Candidate cold tok/s | Candidate warm tok/s | Cold speedup | Seconds saved |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 257.15 | 282.58 | 282.70 | +9.89% | 5.73 |
+| 32,721 | 254.60 | 281.68 | 281.70 | +10.64% | 12.36 |
+
+| Input tokens | Cold A tok/s | Warm A tok/s | Cold B tok/s | Warm B tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 282.57 | 282.66 | 282.59 | 282.73 |
+| 32,721 | 281.68 | 281.73 | 281.67 | 281.68 |
+
+All eight document requests exceeded 275 tok/s and reproduced all
+384 expected output IDs. Cold median decode rates were 36.55 and
+37.43 tok/s against 36.79 and 37.51 on the control. Warm candidate
+decode rates were 39.03 and 39.20 tok/s. The results show a prefill
+improvement on this corpus. They do not establish an absolute device
+limit or a decode speedup.
+
+Peak sampled VRAM was 14.27 GiB. Each pair reported 521 misses and
+retained all 1,907,236,864 staged bytes. All 664 interior one-second
+samples indicated PL2 with a median frequency of 1,917 MHz. Each
+request averaged 70.00 W to two decimal places. Peak package and
+VRAM temperatures were 69 and 66 °C, with no thermal or PROCHOT
+events.
+
+The installed engine SHA-256 is
+`fd8bdb0bb64122867caa500c7ddbb870491deb4ed4bef6d66281805c020ad50f`.
+The previous engine and checker are backed up in
+`benchmarks/b50-iq-b4b727b4/base-build/` on the Intel host.
+The parent directory contains the control and candidate sources,
+run scripts, output IDs, profiles and telemetry.
+
+The private n-gram shard matched the original by SHA-256 and was
+removed after testing. After installation, the 1,024-token padded
+question on the 32K preset reproduced the 48 reference IDs, with a
+median 300.02 tok/s prefill and 41.59 tok/s decode over three warm runs.
