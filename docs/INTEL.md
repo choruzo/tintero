@@ -1,7 +1,7 @@
 # Experimental Intel SYCL backend
 
 For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json),
-[decode measurements](#b50-single-token-projections-and-moe-routing)
+[decode measurements](#b50-two-row-iq-decode)
 and [prefill measurements](#b50-grouped-iq-loads-and-device-resident-mixer-outputs).
 The [default resident preset](qwen4/sycl-b50-resident.json) keeps a
 2,048-position context.
@@ -2428,3 +2428,94 @@ directory. The candidate engine SHA-256 is
 
 After installation the default 41-token benchmark reproduced all
 48 IDs at a median 44.97 decode tok/s across three warm runs.
+
+### B50 two-row IQ decode
+
+During single-token MoE decode, a 32-lane subgroup now computes two
+adjacent output rows from the same expert. Each lane loads eight FP32
+activations per block once and uses them in two independent sums.
+Adjacent subgroups traverse rows of the same expert. The gate and up
+projections share the token input across routes. The down projection
+uses the activation for its own route.
+
+The kernel reuses the IQ dot product from grouped prefill. Odd row
+counts, unaligned inputs, single routes and devices without 32-lane
+subgroups retain their previous paths. No weights are repacked and
+the accumulation order within each row is unchanged. The projection
+checker now compares eight permuted single-token routes against
+independent projections for both shared and per-expert inputs.
+
+#### Kernel selection
+
+A temporary build timed SYCL events for the 120 routed IQ projections
+per token (40 layers). We averaged the last 24 steps of each of three
+48-output requests to exclude the prompt. Profiling adds overhead,
+so the throughput tests below used separate, uninstrumented builds.
+
+| Rows per subgroup | Gate and up µs/token | Down µs/token | Total IQ µs/token |
+| --- | ---: | ---: | ---: |
+| Original single row | 2,627 | 1,550 | 4,176 |
+| One with vector loads and reordered groups | 2,584 | 1,510 | 4,094 |
+| Two | 2,430 | 1,377 | 3,807 |
+| Four | 2,479 | 1,423 | 3,902 |
+| Eight | 3,275 | 1,321 | 4,596 |
+
+Times are rounded independently. Two rows reduced measured IQ time by
+8.8%. Separate builds fusing gate, up and SwiGLU reached 45.91 and
+45.95 tok/s over 512 outputs. Neither showed a consistent gain over
+two rows alone. A fixed-width down kernel failed exact IQ2_XXS parity
+on the synthetic 512-channel fixture. We discarded those variants.
+
+#### Sustained generation
+
+On the same B50 at 70 W we compared the installed `f977beed` build
+against `b5682700` with Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS, the 2,048-position
+preset, 13,824 MiB cache, resident experts, greedy decoding, thinking
+disabled and XMX attention enabled. Each A/B round started a fresh
+engine per build, warmed it with the full request, then measured
+three runs without prompt reuse. Rates cover the 511 decode steps
+after the first output. All outputs matched the same 512 reference IDs.
+
+```bash
+.venv/bin/python -m tools.sycl_decode_bench --tokens 512 --prompt \
+  'Escribe una lista numerada del 1 al 500 con una fruta o verdura en cada línea. Se admiten repeticiones. Empieza por el número 1.'
+```
+
+| Build | Round A tok/s | Round B tok/s | Six-run median tok/s |
+| --- | --- | --- | ---: |
+| Control | 45.730, 45.210, 44.866 | 44.827, 44.628, 44.442 | 44.8465 |
+| Two rows | 46.246, 46.076, 45.988 | 45.931, 45.870, 45.787 | 45.9595 |
+
+The six-run median rose by 2.48%. Every candidate run exceeded 45 tok/s.
+
+The 41- and 256-token prompts with 48 outputs reached 46.845 and
+45.970 decode tok/s respectively, compared with 45.112 and 44.939 on
+the control (three warm runs per build). Both reproduced all 48 IDs.
+
+#### Equivalence and context length
+
+All three CPU and four GPU tests passed, including XMX attention.
+Both FP16 and both INT8 matrix shapes passed the standalone check.
+The 20-, 2,048- and 4,096-token inputs reproduced all 31,784,960
+archived FP32 logits byte for byte. The synthetic 4,096-token server
+case still diverges at token 30 between its first and second requests
+on both builds. Corresponding passes matched all 48 IDs.
+
+We also ran the padded list prompt on the 32K preset after warming
+the engine with the list request alone. Each input was processed in
+full with zero prompt reuse. These are individual runs with repeated
+text. The sustained target above applies to the 62-token prompt.
+
+| Input tokens | Output tokens | Prefill tok/s | Decode tok/s | Matching IDs |
+| ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 512 | 296.70 | 42.31 | 512 |
+| 32,257 | 512 | 294.19 | 42.41 | 512 |
+
+The default 41-token prompt also matched all 48 IDs with XMX disabled
+at a median 45.695 tok/s across three warm runs.
+
+The Intel host keeps the stable engine and checker from `f977beed` in
+`benchmarks/b50-iq-f977beed/base-build/`. The parent directory holds
+the profiles, test logs, reference IDs and experimental builds. The
+new engine SHA-256 is
+`5f215fd11573a46a996fe64a7acde20d99cb3cd7a4f1de98d1e50d4dff274d79`.
