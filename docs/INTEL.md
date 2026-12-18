@@ -1,7 +1,7 @@
 # Experimental Intel SYCL backend
 
 For the Arc Pro B50, see the [32K resident preset](qwen4/sycl-b50-32k.json)
-and [latest prefill measurements](#long-context-prefill-on-the-b50).
+and [latest prefill measurements](#four-row-dense-prefill-on-the-b50).
 The [default resident preset](qwen4/sycl-b50-resident.json) keeps a
 2,048-position context.
 
@@ -44,21 +44,29 @@ On the B50 with resident experts, prefill processes one causal sequence
 in chunks of up to 256 prompt tokens. The first token primes the cache. Each
 layer then projects a whole chunk before moving to the next layer. The
 Q4_K, Q5_K, Q6_K and IQ4_XS kernels reuse each decoded weight across
-tiles of up to 16 input vectors. Q8_0, BF16 and F32 use up to eight
+tiles of up to 16 input vectors. On Battlemage G21 with large GRF
+support, Q4_K, Q5_K and IQ4_XS instead share activations across
+four output rows and weights across eight prompt tokens when both
+dimensions are divisible by the tile size. Q8_0, BF16 and F32 use up to eight
 vectors and can reuse each input across four rows. PLE hashes each
 token against its own causal prefix and the history of earlier chunks.
 On Linux the SYCL loader gives the kernel a random-access hint for
 the mapped n-gram table. PLE projects all keys and values in a chunk
-before applying the causal convolution.
+before applying the causal convolution. For a following chunk of at
+least 16 tokens, the host can prepare one chunk of hashed embeddings
+while the GPU works on later layers. The engine joins this task before
+returning and checks both position and token IDs before reuse.
 Each dot product has its own FP32 accumulator. The router
 selects and weights experts independently per token. For IQ3_XXS, IQ3_S,
 IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M matrices with up to 256 experts, the
 host groups up to eight slots using the same expert and uploads the
 groups once for the gate, up and down projections. A 32-lane subgroup
 on the B50 can process four rows together with 256 registers per
-hardware thread. It decodes each eight-weight code once and accumulates
-the selected inputs separately. Results go back to the original slots before the weighted
-sum in router order. Attention, convolution and delta updates respect
+hardware thread. The grouped IQ kernels load eight contiguous FP32
+activations per lane, decode each eight-weight code once and store the
+two or four adjacent output rows together after subgroup reduction.
+Results go back to the original slots before the weighted sum in
+router order. Attention, convolution and delta updates respect
 causal order. Unsupported layers can fall back to individual projections.
 Chunks of 128, 64, 32, 16, eight and four handle the tail. Up to three remaining
 tokens and the token predicting the first output use the single-token
@@ -1670,3 +1678,307 @@ The validated engine SHA-256 is
 `e13b30a68615d305fa0aa19b6901f3bed74d676096764e8e472ec593059471f1`.
 The previous engine, checker and raw measurements are in
 `benchmarks/b50-long-70e745aa/` in the Intel benchmark workspace.
+
+### Cold document prefill and vectorized MoE on the B50
+
+The control was a fresh build of `8d5a71fc` and the candidate was
+`60f42017`. Both ran on the same 16 GiB Arc Pro B50 with oneAPI
+2026.2.1, oneTBB, Level Zero, the 32K preset, 13,824 MiB of cache,
+resident experts, XMX attention, greedy sampling and thinking off.
+The GGUF shards and the stock 70 W setting were unchanged.
+
+#### Profiling routed experts
+
+We enabled SYCL queue event profiling in separate builds and summed
+device kernel times for the three full 256-token chunks of the
+1,024-token sentence benchmark. Each figure is the mean of two runs,
+in microseconds per input token across the model. The extra event
+waits make the profiling builds unsuitable for end-to-end timing.
+
+| Grouped projection variant | Routed IQ | IQ3_S subset | Down subset |
+| --- | ---: | ---: | ---: |
+| Control | 1,063.21 | 630.02 | 473.06 |
+| Vector loads only | 985.62 | 580.37 | 437.43 |
+| Vector stores only | 989.19 | 588.43 | 424.17 |
+| Both in the final kernel | 914.26 | 536.80 | 393.82 |
+
+IQ3_S and down overlap. The combined change saved 149 µs per token
+(14.0% of routed projection time). The inner loop visits the same
+eight channels in the same order. Lane zero stores consecutive rows
+of the same route together. The single-row kernel retains scalar
+loads. Expert selection, mixture weights and quantization are unchanged.
+
+Sorting groups by expert, transposing activations, grouping four
+subgroups per work-group and unrolling the block loop did not produce
+a repeatable gain. A specialized host top-eight insertion loop gave
+217.55 and 217.30 tok/s against 217.36 and 217.58 for the original
+router. We retained the original. With the first lookahead prototype,
+512-token chunks reached 198.12 cold and 201.57 warm on a 4,096-input
+technical document, below 203.25 and 208.37 for 256-token chunks.
+
+#### Isolating file reads
+
+We used the technical prompts described above, with the same files at
+`70e745aa`, tokenizer, question and 48 greedy outputs. The first shard
+was unchanged. The second was a private, byte-for-byte copy on the same
+NVMe filesystem. Before opening a fresh engine for each pair, the
+benchmark requested `POSIX_FADV_DONTNEED` on that private copy
+only. We never cleared the system page cache. Each engine first
+processed the 40-token question alone to warm the weights and kernels.
+The first full document request is called cold here. The next request
+repeated the whole input with no KV reuse. Timings exclude loading
+the model and preparing the private file.
+
+Linux `/proc/PID/io` read-byte deltas cover the whole request including
+decode. They include other file reads by the engine. We used these
+counters to check the cache state because the advice is best effort.
+At 16,384 inputs the initial control took 83.404 s and read 610.09 MiB.
+A repeat took 82.534 s and read 566.68 MiB. With the same 566.68 MiB
+read, sharing the prompt task arena for lookahead took 81.235 s.
+Using one background reader took 79.723 s. This leaves the arena
+available to normalize mixer inputs and rank sparse keys.
+
+The final implementation also prepares shorter tail chunks. One
+full 256-token lookahead holds 2 MiB of FP32 embeddings at width
+2,048. The convolution and token history still advance only in the
+ordered model loop. Reset discards unused embeddings.
+
+#### Reproducing the document workload
+
+Run the following from the repository root with the B50 environment
+active. This extracts the original corpus without changing the checkout.
+Use `32680` in place of `16343` for 32,721 inputs. The 47 decode steps
+after the first output fill the remaining positions of the 32K preset.
+
+```bash
+corpus=$(mktemp -d)
+git archive 70e745aa docs/INTEL.md docs/API.md docs/BENCHMARK.md docs/qwen4/README.md | tar -C "$corpus" -xf -
+.venv/bin/python -m tools.sycl_decode_bench \
+    --config docs/qwen4/sycl-b50-32k.json \
+    --document "$corpus/docs/INTEL.md" --document "$corpus/docs/API.md" \
+    --document "$corpus/docs/BENCHMARK.md" --document "$corpus/docs/qwen4/README.md" \
+    --document-tokens 16343 --tokens 48 --runs 1 \
+    --prompt 'Resume las limitaciones técnicas en español. Incluye las cifras significativas y sus unidades.'
+```
+
+The benchmark prints the SHA-256 of the JSON input IDs, warms the
+engine with the question alone and reports the first full request
+separately. The median covers only the subsequent full requests. Each
+must reproduce the first document response with zero reused inputs.
+On Linux, `read_bytes` includes storage reads during generation.
+The tool leaves the page cache alone, so the first request can already
+be warm. To reproduce the isolated cold test, point a temporary preset
+at a private model directory with a link to shard one and an independent
+copy of shard two. After syncing the copy and closing any previous
+engine, apply the file advice described above only to that copy before
+each process launch.
+
+| Inputs | SHA-256 of input IDs |
+| ---: | --- |
+| 16,384 | `9ba0ecbb1191b6d164e0ec61fb9674641382d56b870d0f68bcf6c76fb2da3063` |
+| 32,721 | `0bec0b9231856e90cce1f0a0124f795ef10e3b7925af3c3591ce3ea74457f07c` |
+
+#### Long document measurements
+
+The candidate ran two independent pairs per length. Each pair used a
+fresh process, a question-only warm-up, a first full request after file
+advice and a second full request. The rates below use input tokens
+divided by median prefill time. The read columns give both measurements
+in MiB. Decode rates exclude the first output token.
+
+| Input | Pass | Prefill A tok/s | Prefill B tok/s | Median tok/s | Median time | Reads A / B | Decode tok/s |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | Cold | 211.32 | 211.49 | 211.41 | 77.500 s | 566.68 / 566.68 | 36.92 |
+| 16,384 | Repeat | 211.34 | 211.60 | 211.47 | 77.477 s | 0 / 0 | 38.97 |
+| 32,721 | Cold | 210.77 | 210.69 | 210.73 | 155.273 s | 1,051.84 / 1,051.84 | 37.48 |
+| 32,721 | Repeat | 209.35 | 210.74 | 210.04 | 155.785 s | 20.56 / 0 | 39.12 |
+
+All 384 output IDs agreed with the saved technical references. The
+first 32K repeat still incurred physical reads. Additional experimental
+builds ran on the host during that request. In the other 32K pair the
+repeat read zero bytes and prefill times differed by 31 ms. Lookahead
+can hide most of the storage latency for known prompt tokens. It
+cannot prepare the next generated token before sampling it.
+
+Each process logged 521 weight cache misses and 1,907,236,864 bytes
+staged, with the same number of bytes still cached at exit. Peak
+sampled residency was 14.27 GiB. After dropping the first and last
+two samples of each request, all 899 one-second samples showed PL2.
+Each request averaged 70.00 W. Median frequency was 2,000 MHz and
+peak package and VRAM temperatures were 69 and 66 °C. There were
+no thermal or PROCHOT events. This describes the observed range at
+stock power for this model and corpus. It does not establish a
+hardware upper bound or measure model startup or retrieval quality.
+
+The control also ran twice from cold per length. Its single second
+pass per length read zero bytes.
+
+| Inputs | Cold A tok/s | Cold B tok/s | Cold median tok/s | Repeat tok/s | Cold reads A / B MiB | Candidate cold speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 196.44 | 198.51 | 197.47 | 204.25 | 610.09 / 566.68 | +7.06% |
+| 32,721 | 197.54 | 199.45 | 198.49 | 205.04 | 1,095.75 / 1,051.84 | +6.17% |
+
+Comparing only the second cold control with the candidate median at
+the same read volume, prefill fell from 82.534 to 77.500 seconds at
+16K and from 164.056 to 155.273 seconds at 32K.
+
+For an independent check with few distinct n-grams, the 1,024-input
+repeated sentence ran three times after a 41-token warm-up. These
+builds used normal queues without per-kernel profiling. All 48 output
+IDs matched on every run.
+
+| Build | Run 1 tok/s | Run 2 tok/s | Run 3 tok/s | Median tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Control | 216.12 | 216.35 | 216.26 | 216.26 |
+| PLE lookahead | 216.80 | 216.59 | 216.52 | 216.59 |
+| PLE lookahead and vectorized MoE | 223.65 | 223.66 | 223.70 | 223.66 |
+
+#### Validation of `60f42017`
+
+The SYCL CPU suite passed 3/3 tests and the B50 passed 4/4 including
+XMX. The 770-token miniature model now exercises three full 256-token
+chunks with EOS boundaries. Maximum absolute logit error against the
+scalar model was 0.000273. Both shapes of the standalone FP16 and
+INT8 XMX checks passed. The full model matched all 31,784,960 finite
+FP32 logits byte for byte on the 20/32, 2,048/48 and 4,096/48
+input/output tests. As in the previous release, the 4,096-token
+synthetic prompt can give different outputs on the first and second
+server requests. We compared corresponding cache states.
+
+On the 2,048-position preset, the standard 41- and 256-token prompts
+reproduced the 48 reference IDs each. Decode medians were 41.59 and
+41.45 tok/s. The 62-token list request matched the 512 reference IDs
+and reached 41.36 tok/s across three warm runs.
+
+With the list request padded to 16,384 tokens and the 32K preset,
+each fresh engine first generated 48 tokens on the unpadded question.
+All three long generations matched the 512 saved IDs.
+
+| 16,384 inputs / 512 outputs | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| Candidate first run | 219.52 | 37.17 |
+| Fresh control | 211.32 | 39.00 |
+| Candidate repeat | 217.86 | 39.18 |
+
+Both prefill measurements beat the control. These observations show
+no consistent decode gain.
+
+### Four-row dense prefill on the B50
+
+After the routed MoE changes, profiling still showed substantial
+device time in the large dense matrices. Build `f59dcf87` adds a
+Battlemage G21 path for Q4_K, Q5_K and IQ4_XS to `60f42017`. For
+each 256-channel block a lane decodes eight weights per output row.
+The four rows share one input load per channel and prompt token.
+The kernel requests 256 registers per hardware thread, accumulates
+32 FP32 sums per lane and stores four neighboring results together.
+This preserves the channel sequence and subgroup reduction. It
+requires no additional persistent copies of model weights. XMX
+continues to accelerate attention.
+
+With a 41-token warm-up and the 1,024-token repeated sentence, changing
+the shape of the dense tile gave the following results. Each build
+matched all 48 output IDs in both trials.
+
+| Output rows × prompt tokens | Run 1 tok/s | Run 2 tok/s |
+| --- | ---: | ---: |
+| 2 × 16 | 257.28 | 258.09 |
+| 4 × 16 | 80.76 | 80.45 |
+| 8 × 4 | 203.05 | 203.28 |
+| 4 × 8 | 259.52 | 259.67 |
+
+An earlier set of three runs of the selected 4 × 8 kernel gave 251.76,
+253.09 and 257.09 tok/s, compared with 223.66 median before tiling.
+The small difference between 2 × 16 and 4 × 8 is within the observed
+variation. Vectorizing only the stores of the shared expert and other
+four-row Q8_0, BF16 and F32 projections gave 224.31 and 223.98 against
+224.99 and 223.49 on the same baseline. We did not retain that change.
+
+#### Precision and generation
+
+The final projection checker exercises both 37-row fallback and 36-row
+tiled Q4_K matrices, plus 36-row Q5_K and IQ4_XS matrices. It checks
+prompt sizes from four through 256 against independent projections.
+The CPU suite passed 3/3 tests and the GPU suite passed 4/4. The
+standalone XMX FP16 and INT8 checks passed both shapes. The 770-token
+XMX test had maximum absolute error 0.000273. All three full-model
+logit dumps matched the saved reference byte for byte across 31,784,960
+finite FP32 values.
+
+The 41- and 256-token prompts matched all 48 output IDs each, with
+median decode rates of 41.49 and 41.60 tok/s. The latter reached
+228.68 tok/s prefill. The 62-token list request gave 41.46, 41.50 and
+41.45 decode tok/s in three warm 512-output trials. With 16,384 inputs
+and 512 outputs on the 32K preset the list request reached 253.20
+tok/s prefill and 39.25 tok/s decode, compared with 211.32 and 39.00
+on `8d5a71fc`. All 512 IDs agreed in every comparison.
+
+The 4,096-input synthetic server test reproduced the control's first
+and second responses exactly. Both builds changed at output token 30
+between requests. The final build ran at 254.18 and 257.35 tok/s.
+Separately, the document benchmark in `072d1d20` reproduced the
+4,096-input technical workload and all 48 expected IDs on `60f42017`.
+It reported 209,510,400 and zero bytes read on consecutive requests.
+
+#### Cold technical documents with the final kernel
+
+We repeated the [isolated file test](#isolating-file-reads) and
+[document workload](#reproducing-the-document-workload) with the same
+two inputs and fresh processes. Both copies of the 20.27 GiB n-gram
+shard had SHA-256
+`537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e`.
+Each column below divides the input length by the median of two
+first-pass prefill times. Speedup is relative to the original control.
+
+| Input | `8d5a71fc` tok/s | `60f42017` tok/s | `f59dcf87` tok/s | Final time | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 197.47 | 211.41 | 243.92 | 67.170 s | +23.52% |
+| 32,721 | 198.49 | 210.73 | 242.43 | 134.973 s | +22.13% |
+
+The cold 16K requests took 67.151 and 67.188 seconds. Each read
+566.68 MiB. The cold 32K requests took 134.901 and 135.045 seconds.
+Each read 1,051.84 MiB. Against the control runs with equal read
+volumes this saved 15.36 and 29.08 seconds respectively.
+
+All four repeat requests read zero bytes. Median repeat prefill was
+243.82 tok/s at 16K and 242.32 at 32K. Median decode was 36.95 and
+37.52 tok/s on the first requests, then 38.89 and 39.22 on repeats.
+All eight requests processed the entire prompt and reproduced all
+384 reference output IDs.
+
+Each pair again recorded 521 misses and 1,907,236,864 bytes staged
+and retained. Peak sampled residency was 14.27 GiB. All 775 interior
+one-second samples indicated PL2. Mean power was 70.00 W for each
+request. Median clock was 1,983 MHz and peak package and VRAM
+temperatures were 69 and 66 °C, with no thermal or PROCHOT events.
+This gives a measured range of 242–244 input tok/s for these technical
+documents at stock power. Other kernels, inputs and model layouts may
+give different results.
+
+#### Projection time by format
+
+The same [event profiling procedure](#profiling-routed-experts)
+gave these mean device times in microseconds per input token.
+Totals cover the profiled projection kernels only.
+
+| Build | Routed IQ | Q4_K and Q5_K | IQ4_XS | Q8_0 | Other | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `8d5a71fc` | 1,063.21 | 1,168.81 | 472.28 | 679.39 | 242.09 | 3,625.79 |
+| `60f42017` | 914.26 | 1,147.64 | 469.59 | 676.47 | 238.94 | 3,446.91 |
+| `f59dcf87` | 922.23 | 638.79 | 368.20 | 682.87 | 241.27 | 2,853.36 |
+
+Total projection time fell 21.3% relative to the original build.
+Routed IQ remains the largest measured group. Reducing the time
+spent reading the n-gram shard further would have little impact on
+these runs because prefill already overlaps the reads with compute.
+
+The validated engine SHA-256 is
+`59c1165200c6ea1f181bdc5c8149b72a0ff1c4f590f01f3acac1d2c9b5db5490`.
+The previous engine and checker, benchmark scripts, per-request IDs
+and telemetry are in `benchmarks/b50-cold-8d5a71fc/` in the Intel
+workspace. The private n-gram copy is temporary.
+
+After installation, the standard 1,024-token padded benchmark with the
+32K preset gave 260.89 tok/s prefill and 41.16 tok/s decode over
+three warm repetitions. The warm-up and all three repetitions matched
+the saved 48 output IDs.
