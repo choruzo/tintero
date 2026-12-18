@@ -184,22 +184,54 @@ std::array<Dots<N>, Rows> iq_dot(const uint8_t* p, size_t stride,
     return sums;
 }
 
+// Each lane owns one channel in each of the eight 32-channel groups.
+template<qwen4::Quant quant>
+std::array<float, 8> k_values(const uint8_t* p, size_t lane) {
+    std::array<float, 8> w;
+    const float d = qwen4::half_at(p);
+    if constexpr (quant == qwen4::QUANT_IQ4_XS) {
+        const int high = p[2] | (p[3] << 8);
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const int s = ((p[4 + g / 2] >> (4 * (g % 2))) & 15) | (((high >> (2 * g)) & 3) << 4);
+            const int idx = (p[8 + 16 * g + lane % 16] >> (4 * (lane / 16))) & 15;
+            constexpr int8_t values[] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                         1, 13, 25, 38, 53, 69, 89, 113};
+            const int v = values[idx];
+            w[g] = d * (s - 32) * v;
+        }
+    } else {
+        constexpr bool q5 = quant == qwen4::QUANT_Q5_K;
+        static_assert(q5 || quant == qwen4::QUANT_Q4_K);
+        const float m = qwen4::half_at(p + 2);
+        uint32_t scales[3];
+        std::memcpy(scales, p + 4, sizeof(scales));
+        const auto* low = p + (q5 ? 48 : 16);
+        const int high = q5 ? p[16 + lane] : 0;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            // Q4_K and Q5_K share the same six-bit scales and minima.
+            const int shift = 8 * (g % 4);
+            const int a0 = (scales[0] >> shift) & 255;
+            const int z0 = (scales[1] >> shift) & 255;
+            const int az = (scales[2] >> shift) & 255;
+            const int a = g < 4 ? a0 & 63 : (az & 15) | ((a0 >> 6) << 4);
+            const int z = g < 4 ? z0 & 63 : (az >> 4) | ((z0 >> 6) << 4);
+            int q = (low[(g / 2) * 32 + lane] >> (4 * (g % 2))) & 15;
+            if constexpr (q5) q |= ((high >> g) & 1) << 4;
+            w[g] = d * a * q - m * z;
+        }
+    }
+    return w;
+}
+
 template<size_t N = 1>
 Dots<N> iq4_dot(const uint8_t* data, const float* x, size_t width, size_t lane) {
     Dots<N> sum;
     for (size_t base = 0; base < width; base += 256) {
-        const auto* blk = data + (base / 256) * 136;
-        const float d = qwen4::half_at(blk);
-        const int high = blk[2] | (blk[3] << 8);
+        const auto w = k_values<qwen4::QUANT_IQ4_XS>(data + (base / 256) * 136, lane);
 #pragma unroll
-        for (int g = 0; g < 8; ++g) {
-            const int s = ((blk[4 + g / 2] >> (4 * (g % 2))) & 15) | (((high >> (2 * g)) & 3) << 4);
-            const int idx = (blk[8 + 16 * g + lane % 16] >> (4 * (lane / 16))) & 15;
-            constexpr int8_t values[] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                         1, 13, 25, 38, 53, 69, 89, 113};
-            const int v = values[idx];
-            sum.add(d * (s - 32) * v, x, width, base + g * 32 + lane);
-        }
+        for (int g = 0; g < 8; ++g) sum.add(w[g], x, width, base + g * 32 + lane);
     }
     return sum;
 }
@@ -215,32 +247,62 @@ Dots<N> block_dot(const uint8_t* data, const float* x, size_t width, size_t lane
 #pragma unroll 4
     for (size_t b = lane / 32; b < width / block; b += lanes / 32) {
         const auto* p = data + b * bytes;
-        const float d = qwen4::half_at(p);
         if constexpr (q8) {
+            const float d = qwen4::half_at(p);
             sum.add(d * static_cast<int8_t>(p[2 + lane % 32]), x, width, b * block + lane % 32);
         } else {
-            const float m = qwen4::half_at(p + 2);
-            uint32_t scales[3];
-            std::memcpy(scales, p + 4, sizeof(scales));
-            const auto* low = p + (q5 ? 48 : 16);
-            const int high = q5 ? p[16 + lane] : 0;
+            const auto w = k_values<quant>(p, lane);
 #pragma unroll
-            for (int g = 0; g < 8; ++g) {
-                // Q4_K and Q5_K share the same six-bit scales and minima.
-                const int shift = 8 * (g % 4);
-                const int a0 = (scales[0] >> shift) & 255;
-                const int z0 = (scales[1] >> shift) & 255;
-                const int az = (scales[2] >> shift) & 255;
-                const int a = g < 4 ? a0 & 63 : (az & 15) | ((a0 >> 6) << 4);
-                const int z = g < 4 ? z0 & 63 : (az >> 4) | ((z0 >> 6) << 4);
-                int q = (low[(g / 2) * 32 + lane] >> (4 * (g % 2))) & 15;
-                if constexpr (q5) q |= ((high >> g) & 1) << 4;
-                sum.add((d * a * q - m * z), x, width, b * block + g * 32 + lane);
-            }
+            for (int g = 0; g < 8; ++g) sum.add(w[g], x, width, b * block + g * 32 + lane);
         }
     }
     return sum;
 }
+
+#ifdef SYCL_EXT_INTEL_GRF_SIZE
+// Four adjacent rows share each activation. With eight prompt tokens the
+// 32 FP32 accumulators and decoded weights fit in the large BMG register file.
+template<qwen4::Quant quant>
+sycl::event k_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, float* y,
+                     size_t width, size_t rows, size_t stride, size_t tokens) {
+    namespace ex = sycl::ext::oneapi::experimental;
+    constexpr size_t height = 4, columns = 8;
+    constexpr size_t bytes = quant == qwen4::QUANT_Q4_K ? 144 : quant == qwen4::QUANT_Q5_K ? 176 : 136;
+    return queue.parallel_for(sycl::nd_range<2>({tokens / columns, rows / height * 32}, {1, 32}),
+                              ex::properties{sycl::ext::intel::experimental::grf_size<256>},
+                              [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+        const size_t row = it.get_group(1) * height, lane = it.get_local_id(1), start = it.get_group(0) * columns;
+        Dots<columns> acc[height];
+        for (size_t base = 0; base < width; base += 256) {
+            std::array<std::array<float, 8>, height> w;
+#pragma unroll
+            for (size_t r = 0; r < height; ++r)
+                w[r] = k_values<quant>(data + (row + r) * stride + (base / 256) * bytes, lane);
+#pragma unroll
+            for (size_t g = 0; g < 8; ++g) {
+#pragma unroll
+                for (size_t t = 0; t < columns; ++t) {
+                    const float x = inputs[(start + t) * width + base + g * 32 + lane];
+#pragma unroll
+                    for (size_t r = 0; r < height; ++r) acc[r].sums[t] += w[r][g] * x;
+                }
+            }
+        }
+#pragma unroll
+        for (size_t t = 0; t < columns; ++t) {
+            sycl::float4 values;
+#pragma unroll
+            for (size_t r = 0; r < height; ++r)
+                values[r] = sycl::reduce_over_group(it.get_sub_group(), acc[r].sums[t], sycl::plus<float>());
+            if (!lane) {
+                auto dst = sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                    sycl::access::decorated::no>(y + (start + t) * rows + row);
+                values.store(0, dst);
+            }
+        }
+    });
+}
+#endif
 
 // The first work-group dimension covers independent column tiles in a prompt chunk.
 template<qwen4::Quant quant, size_t n>
@@ -351,6 +413,16 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             if (!routes.subgroup32 || !routes.separate_inputs || routes.count != n ||
                 !qwen4::Weights::is_prompt_batch(n) || matrices != 1)
                 throw std::invalid_argument("Invalid SYCL prompt projection");
+#ifdef SYCL_EXT_INTEL_GRF_SIZE
+            if constexpr (quant == qwen4::QUANT_Q4_K || quant == qwen4::QUANT_Q5_K || quant == qwen4::QUANT_IQ4_XS) {
+                namespace ex = sycl::ext::oneapi::experimental;
+                if (n % 8 == 0 && rows % 4 == 0 &&
+                    queue.get_device().ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21)) {
+                    done = k_prompt<quant>(queue, data, inputs, y, width, rows, stride, n);
+                    return;
+                }
+            }
+#endif
             auto submit = [&]<size_t columns>() {
                 return dense_prompt<quant, columns>(queue, data, inputs, y, width, rows, stride, n / columns, done);
             };

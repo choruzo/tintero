@@ -262,10 +262,10 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
               << " max_abs_error=" << max_error << " PASS\n";
 }
 
-void fixture(sycl::queue& queue, uint32_t type) {
+void fixture(sycl::queue& queue, uint32_t type, size_t rows = 37) {
     int elems, bytes;
     if (!strata::block_geometry(type, elems, bytes)) throw std::logic_error("Unknown block");
-    constexpr size_t rows = 37, blocks = 3;
+    constexpr size_t blocks = 3;
     std::vector<uint8_t> data(rows * blocks * bytes);
     for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i * 83 + i / 13);
     for (size_t b = 0; b < rows * blocks; ++b) {
@@ -276,7 +276,7 @@ void fixture(sycl::queue& queue, uint32_t type) {
             p[208] = p[0];
             p[209] = p[1];
         }
-        if (type == qwen4::QUANT_Q4_K) {
+        if (type == qwen4::QUANT_Q4_K || type == qwen4::QUANT_Q5_K) {
             p[2] = 51;
             p[3] = 0x24;
         }
@@ -367,6 +367,10 @@ int main(int argc, char** argv) try {
         check_routes(queue);
         fixture(queue, qwen4::QUANT_Q8_0);
         fixture(queue, qwen4::QUANT_Q4_K);
+        // Exercise four-row prompt tiles as well as the odd-height fallback.
+        fixture(queue, qwen4::QUANT_Q4_K, 36);
+        fixture(queue, qwen4::QUANT_Q5_K, 36);
+        fixture(queue, qwen4::QUANT_IQ4_XS, 36);
         fixture(queue, qwen4::QUANT_Q6_K);
         fixture(queue, qwen4::QUANT_IQ3_XXS);
     } else {
