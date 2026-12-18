@@ -27,6 +27,7 @@ struct Weights::Impl {
     using HostAllocator = sycl::usm_allocator<float, sycl::usm::alloc::host>;
     std::optional<std::vector<float, HostAllocator>> mixer_input;
     Vec mixer_fallback;
+    std::optional<std::vector<float, HostAllocator>> decode_output;
     bool subgroup32 = false;
     bool half_attention = false;
     bool xmx = false, xmx8 = false;
@@ -111,6 +112,8 @@ struct Weights::Impl {
         queue.emplace(tintero::intel::make_queue(options.cpu));
         const auto device = queue->get_device();
         subgroup32 = tintero::intel::supports_subgroup32(device);
+        if (subgroup32 && device.has(sycl::aspect::usm_host_allocations))
+            decode_output.emplace(HostAllocator(*queue));
         half_attention = device.has(sycl::aspect::fp16) &&
             device.get_info<sycl::info::device::max_work_group_size>() >= SyclAttentionState::dim;
         if (options.xmx) {
@@ -201,6 +204,23 @@ struct Weights::Impl {
 
     void reserve(std::optional<DeviceBuffer<float>>& buffer, size_t count) {
         if (!buffer || buffer->size() < count) buffer.emplace(*queue, count);
+    }
+
+    // Small single-token results can be written straight to host USM.
+    // The in-order queue is drained before the host reads or reuses it.
+    float* decode_target(size_t batch, size_t count) {
+        if (batch != 1 || !decode_output) return nullptr;
+        if (decode_output->size() < count) decode_output->resize(count);
+        return decode_output->data();
+    }
+
+    void read_result(Vec& result, const float* src, bool on_host) {
+        if (on_host) {
+            queue->wait_and_throw();
+            std::copy_n(src, result.size(), result.data());
+        } else {
+            queue->copy(src, result.data(), result.size()).wait_and_throw();
+        }
     }
 
     void prepare_input(PromptInput x) {
@@ -528,7 +548,8 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
     auto* l = low->data();
     auto* active = impl_->activated->data();
     const auto* g = gates->data();
-    auto* dst = output->data();
+    auto* host = keep_hidden ? nullptr : impl_->decode_target(batch, batch * stride);
+    auto* dst = host ? host : output->data();
     try {
         q.memcpy(input->data(), x.data(), x.size() * sizeof(float));
         impl_->project_cached(a, *input, *low, batch);
@@ -551,7 +572,7 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
         });
         // The next router or recurrent projection consumes the hidden
         // vectors in place. Only injection factors need to reach the CPU.
-        q.copy(dst + (keep_hidden ? batch * width : 0), result.data(), result.size()).wait_and_throw();
+        impl_->read_result(result, dst + (keep_hidden ? batch * width : 0), host != nullptr);
     } catch (...) {
         q.wait();
         throw;
@@ -692,9 +713,10 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
             impl_->project_cached(ss, *impl_->input, *impl_->up, batch);
             logit = impl_->up->data();
         }
-        // Reuse the now-dead input for the sum in router order.
+        // Batched sums reuse the now-dead input. Decode can write to host USM.
         const auto* routed = impl_->output->data();
-        auto* sum = impl_->input->data();
+        auto* host = impl_->decode_target(batch, x.size());
+        auto* sum = host ? host : impl_->input->data();
         const size_t active = routes.count / batch;
         auto accumulate = [&](auto factors) {
             if constexpr (!std::is_pointer_v<decltype(factors)>)
@@ -714,7 +736,7 @@ Weights::ExpertBatch Weights::expert_batch(const std::string& prefix, PromptInpu
         };
         if (batch == 1) accumulate(std::array<float, Routes::max_active>{});
         else accumulate(impl_->expert_scales->data());
-        q.memcpy(output.data(), sum, output.size() * sizeof(float)).wait_and_throw();
+        impl_->read_result(output, sum, host != nullptr);
     } catch (...) {
         q.wait();
         throw;
