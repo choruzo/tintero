@@ -91,7 +91,8 @@ struct SyclAttentionState {
         });
 
         constexpr size_t lanes = 32;
-        if (subgroup32 && (heads / kv_heads) % 4 == 0 && pitch >= 256) {
+        const bool tiled = subgroup32 && (heads / kv_heads) % 4 == 0 && pitch >= 256;
+        if (tiled) {
             // Reuse a key across query heads and each query across
             // consecutive selections. Preserve each lane's channel order.
             auto score = [&]<size_t shared, size_t keys>() {
@@ -110,6 +111,22 @@ struct SyclAttentionState {
                         const size_t index = j + r < visible ? j + r : j;
                         const size_t pos = ids ? size_t(ids[token * pitch + index]) : index;
                         rows[r] = base + 2 * pos * width;
+                    }
+                    // During sparse decode the first group of query heads
+                    // for each KV head also packs its selected values. Keep
+                    // all rows of a 16-column XMX strip contiguous.
+                    if (gathered && h % (heads / kv_heads) == 0) {
+                        constexpr size_t tile = tintero::intel::xmx_tile;
+#pragma unroll
+                        for (size_t r = 0; r < keys; ++r) {
+                            if (j + r >= full) continue;
+#pragma unroll
+                            for (size_t i = lane; i < dim; i += lanes) {
+                                const size_t col = h / (heads / kv_heads) * dim + i;
+                                const size_t strip = col / tile * tile * full;
+                                gathered[strip + (j + r) * tile + col % tile] = rows[r][width + i];
+                            }
+                        }
                     }
                     float dots[keys][shared] = {};
 #pragma unroll
@@ -136,6 +153,7 @@ struct SyclAttentionState {
                 });
             };
             if (batch > 1 && (heads / kv_heads) % 8 == 0) score.template operator()<8, 4>();
+            else if (batch == 1) score.template operator()<4, 2>();
             else score.template operator()<4, 1>();
         } else {
             q.parallel_for(sycl::nd_range<2>({batch, heads * pitch * lanes}, {1, lanes}), [=](sycl::nd_item<2> it) {
@@ -185,14 +203,17 @@ struct SyclAttentionState {
         // Queries have no further readers. Reuse their space for the result.
         if (full) {
             // Keep the compact V buffer for single-token decode only.
-            if (gathered) {
+            if (gathered && !tiled) {
                 q.parallel_for(sycl::range<2>(batch, full * width), [=](sycl::id<2> id) {
                     const size_t i = id[1], pos = ids[id[0] * pitch + i / width];
                     gathered[id[0] * full * width + i] = kv[(2 * pos + 1) * width + i % width];
                 });
             }
             auto values = [&]<size_t M>() {
-                if (ids && !gathered) {
+                if (gathered && tiled) {
+                    tintero::intel::xmx_attention_values<M, false, true>(q, heads, kv_heads, dim, full,
+                        gathered, tintero::intel::xmx_tile, split, work, batch, nullptr, 0);
+                } else if (ids && !gathered) {
                     tintero::intel::xmx_attention_values<M, true>(q, heads, kv_heads, dim, full,
                         kv + width, 2 * width, split, work, batch, ids, pitch);
                 } else {
