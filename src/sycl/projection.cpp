@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #if __has_include(<sycl/ext/intel/experimental/grf_size_properties.hpp>)
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -171,8 +172,9 @@ std::array<Dots<N>, Rows> iq_dot(const uint8_t* p, size_t stride,
 #pragma unroll
                 for (size_t j = 0; j < 8; ++j) xs[j] = src[j];
             } else {
-                xs.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                     sycl::access::decorated::no>(src));
+                // Grouped IQ inputs start on a float8 boundary. Blocks
+                // contain 256 channels and each lane advances by eight.
+                std::memcpy(&xs, std::assume_aligned<sizeof(xs)>(src), sizeof(xs));
             }
 #pragma unroll
             for (size_t j = 0; j < 8; ++j) {
@@ -587,7 +589,8 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             const size_t fanout = routes.separate_inputs ? 1 : routes.count / routes.tokens;
             if constexpr (quant == qwen4::QUANT_IQ3_XXS || qwen4::iq_lowbit::is_type(quant)) {
                 if (!routes.grouped.empty() && rows % 2 == 0 && matrices <= 256 && std::has_single_bit(fanout) &&
-                    width <= UINT32_MAX / Routes::capacity) {
+                    width <= UINT32_MAX / Routes::capacity &&
+                    reinterpret_cast<uintptr_t>(inputs) % sizeof(sycl::float8) == 0) {
                     const unsigned shift = std::countr_zero(fanout);
                     const auto* groups = routes.grouped.data();
                     const size_t jobs = routes.grouped.size();
