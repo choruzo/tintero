@@ -162,12 +162,22 @@ std::array<Dots<N>, Rows> iq_dot(const uint8_t* p, size_t stride,
 #pragma unroll
         for (size_t r = 0; r < Rows; ++r) weights[r] = iq_values<quant>(p + r * stride, lane);
 #pragma unroll
-        for (size_t j = 0; j < 8; ++j) {
+        for (size_t t = 0; t < N; ++t) {
+            // The eight contiguous channels owned by this lane are shared
+            // by every row. Keep scalar loads for single-row decode.
+            const float* src = inputs[t] + base + lane * 8;
+            sycl::float8 xs;
+            if constexpr (Rows == 1) {
 #pragma unroll
-            for (size_t t = 0; t < N; ++t) {
-                const float x = inputs[t][base + lane * 8 + j];
+                for (size_t j = 0; j < 8; ++j) xs[j] = src[j];
+            } else {
+                xs.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                     sycl::access::decorated::no>(src));
+            }
 #pragma unroll
-                for (size_t r = 0; r < Rows; ++r) sums[r].sums[t] += weights[r][j] * x;
+            for (size_t j = 0; j < 8; ++j) {
+#pragma unroll
+                for (size_t r = 0; r < Rows; ++r) sums[r].sums[t] += weights[r][j] * xs[j];
             }
         }
     }
@@ -433,12 +443,17 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                                     columns[i] = inputs + (unsigned(slot(i)) >> shift) * unsigned(width);
                                 auto sums = iq_dot<quant, height>(p, stride, columns, width, lane);
 #pragma unroll
-                                for (size_t r = 0; r < height; ++r) {
+                                for (size_t i = 0; i < count; ++i) {
+                                    sycl::vec<float, height> results;
 #pragma unroll
-                                    for (size_t i = 0; i < count; ++i) {
-                                        float v = sycl::reduce_over_group(it.get_sub_group(), sums[r].sums[i],
-                                                                          sycl::plus<float>());
-                                        if (!lane) y[slot(i) * rows + row + r] = v;
+                                    for (size_t r = 0; r < height; ++r)
+                                        results[r] = sycl::reduce_over_group(
+                                            it.get_sub_group(), sums[r].sums[i], sycl::plus<float>());
+                                    if (!lane) {
+                                        auto dst = sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                                            sycl::access::decorated::no>(
+                                            y + slot(i) * rows + row);
+                                        results.store(0, dst);
                                     }
                                 }
                             };
