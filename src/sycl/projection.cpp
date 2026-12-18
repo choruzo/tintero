@@ -368,6 +368,37 @@ sycl::event wide_prompt(sycl::queue& queue, const uint8_t* data, const float* in
     });
 }
 
+// Four adjacent dense rows share the input channels. Each lane keeps
+// the same channel order and subgroup reduction as the single-row path.
+template<qwen4::Quant quant>
+sycl::event dense_rows(sycl::queue& queue, const uint8_t* data, const float* x, float* y,
+                       size_t width, size_t rows, size_t stride) {
+    constexpr size_t height = 4;
+    constexpr size_t bytes = quant == qwen4::QUANT_Q4_K ? 144 : quant == qwen4::QUANT_Q5_K ? 176 : 136;
+    return queue.parallel_for(sycl::nd_range<1>(rows / height * 32, 32),
+                              [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const size_t lane = it.get_local_id(0), row = it.get_group(0) * height;
+        float sums[height] = {};
+#pragma unroll 1
+        for (size_t b = 0; b < width / 256; ++b) {
+            float xs[8];
+#pragma unroll
+            for (size_t j = 0; j < 8; ++j) xs[j] = x[b * 256 + j * 32 + lane];
+#pragma unroll
+            for (size_t r = 0; r < height; ++r) {
+                const auto w = k_values<quant>(data + (row + r) * stride + b * bytes, lane);
+#pragma unroll
+                for (size_t j = 0; j < 8; ++j) sums[r] += w[j] * xs[j];
+            }
+        }
+#pragma unroll
+        for (size_t r = 0; r < height; ++r) {
+            const float v = sycl::reduce_over_group(it.get_sub_group(), sums[r], sycl::plus<float>());
+            if (!lane) y[row + r] = v;
+        }
+    });
+}
+
 // The common single-token projections have fixed channel counts. Keep
 // their packed GGUF rows and the lane order used by the general kernels.
 template<qwen4::Quant quant, size_t width, size_t lanes>
@@ -615,6 +646,13 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
         // the routing array nor a second work-group dimension.
         if (routes.subgroup32 && routes.count == 1) {
             const auto* first = data + size_t(routes.ids[0]) * rows * stride;
+            if constexpr (quant == qwen4::QUANT_Q4_K || quant == qwen4::QUANT_Q5_K ||
+                          quant == qwen4::QUANT_IQ4_XS) {
+                if (rows % 4 == 0) {
+                    done = dense_rows<quant>(queue, first, inputs, y, width, rows, stride);
+                    return;
+                }
+            }
             if constexpr (q8 || quant == qwen4::QUANT_Q6_K) {
                 constexpr size_t channels = q8 ? 256 : 2048;
                 if (width == channels) {
