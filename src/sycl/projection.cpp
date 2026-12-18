@@ -304,6 +304,58 @@ sycl::event k_prompt(sycl::queue& queue, const uint8_t* data, const float* input
 }
 #endif
 
+// Wide mixers, expert routers and recurrent controls split each dot
+// across 256 lanes. Reuse each activation across four rows without
+// changing channel order or the BMG G21 single-token reduction tree.
+template<qwen4::Quant quant, size_t N>
+sycl::event wide_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, float* y,
+                        size_t width, size_t rows, size_t stride, size_t tiles) {
+    constexpr size_t height = 4, lanes = 256;
+    const sycl::nd_range<2> range({tiles, rows / height * lanes}, {1, lanes});
+    constexpr size_t groups = lanes / 32;
+    return queue.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> partials(height * N * groups, cgh);
+        cgh.parallel_for(range, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+            const size_t row = it.get_group(1) * height, start = it.get_group(0) * N, lane = it.get_local_id(1);
+            Dots<N> acc[height];
+#pragma unroll 2
+            for (size_t j = lane; j < width; j += lanes) {
+                float w[height];
+#pragma unroll
+                for (size_t r = 0; r < height; ++r)
+                    w[r] = qwen4::unpack<quant>(data + (row + r) * stride, int(j));
+#pragma unroll
+                for (size_t t = 0; t < N; ++t) {
+                    const float x = inputs[(start + t) * width + j];
+#pragma unroll
+                    for (size_t r = 0; r < height; ++r) acc[r].sums[t] += w[r] * x;
+                }
+            }
+            // Publish all the subgroup sums before a single work-group
+            // barrier. Each of the first height * N lanes finishes one dot.
+            const auto sg = it.get_sub_group();
+#pragma unroll
+            for (size_t r = 0; r < height; ++r) {
+#pragma unroll
+                for (size_t t = 0; t < N; ++t) {
+                    const float v = sycl::reduce_over_group(sg, acc[r].sums[t], sycl::plus<float>());
+                    if (sg.leader()) partials[(r * N + t) * groups + sg.get_group_linear_id()] = v;
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            if (lane < height * N) {
+                // Match the eight-subgroup FP32 tree (distances 4, 2, 1).
+                const size_t i = lane * groups;
+                const float a = partials[i] + partials[i + 4];
+                const float b = partials[i + 1] + partials[i + 5];
+                const float c = partials[i + 2] + partials[i + 6];
+                const float d = partials[i + 3] + partials[i + 7];
+                y[(start + lane % N) * rows + row + lane / N] = (a + c) + (b + d);
+            }
+        });
+    });
+}
+
 // The first work-group dimension covers independent column tiles in a prompt chunk.
 template<qwen4::Quant quant, size_t n>
 bool dense_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, float* y,
@@ -313,6 +365,16 @@ bool dense_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, 
     if constexpr (q8 || control) {
         const bool wide = q8 ? width >= 4096 && rows <= 512 : width >= 2048 && rows <= 256;
         if (wide && queue.get_device().get_info<sycl::info::device::max_work_group_size>() >= 256) {
+#ifdef SYCL_EXT_INTEL_GRF_SIZE
+            if constexpr (n <= 8) {
+                namespace ex = sycl::ext::oneapi::experimental;
+                if (rows % 4 == 0 &&
+                    queue.get_device().ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21)) {
+                    done = wide_prompt<quant, n>(queue, data, inputs, y, width, rows, stride, tiles);
+                    return true;
+                }
+            }
+#endif
             done = queue.parallel_for(sycl::nd_range<2>({tiles, rows * 256}, {1, 256}), [=](sycl::nd_item<2> it) {
                 const size_t row = it.get_group(1), lane = it.get_local_id(1), start = it.get_group(0) * n;
                 const auto* p = data + row * stride;

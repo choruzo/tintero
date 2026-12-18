@@ -6,6 +6,7 @@
 #include "qwen4/weight_codec.hpp"
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <random>
 #include <string_view>
@@ -269,6 +270,15 @@ void fixture(sycl::queue& queue, uint32_t type, size_t rows = 37, size_t blocks 
     for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i * 83 + i / 13);
     for (size_t b = 0; b < rows * blocks; ++b) {
         auto* p = data.data() + b * bytes;
+        if (type == qwen4::QUANT_F32 || type == qwen4::QUANT_BF16) {
+            const float v = std::cos(float(b + 1) * 0.13f) * 0.125f;
+            if (type == qwen4::QUANT_F32) std::memcpy(p, &v, sizeof(v));
+            else {
+                const auto bits = uint16_t(std::bit_cast<uint32_t>(v) >> 16);
+                std::memcpy(p, &bits, sizeof(bits));
+            }
+            continue;
+        }
         p[0] = 17;
         p[1] = b % 3 == 0 ? 0x00 : (b % 3 == 1 ? 0x9c : 0x1b);
         if (type == qwen4::QUANT_Q6_K) {
@@ -370,6 +380,8 @@ int main(int argc, char** argv) try {
         fixture(queue, qwen4::QUANT_Q8_0, 260, 256);
         fixture(queue, qwen4::QUANT_Q8_0, 12, 129);
         fixture(queue, qwen4::QUANT_Q8_0, 13, 129);
+        fixture(queue, qwen4::QUANT_F32, 256, 2048);
+        fixture(queue, qwen4::QUANT_BF16, 64, 2048);
         fixture(queue, qwen4::QUANT_Q4_K);
         // Exercise four-row prompt tiles as well as the odd-height fallback.
         fixture(queue, qwen4::QUANT_Q4_K, 36);
