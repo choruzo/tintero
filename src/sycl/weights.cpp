@@ -540,7 +540,7 @@ bool Weights::delta_step(std::shared_ptr<SyclDeltaState>& state, const Vec& qkv,
 }
 
 // Host normalization writes directly into reusable transfer storage.
-// Only the prompt path needs this buffer. Each mix waits for its upload.
+// Both prompt and decode wait for the upload before returning.
 std::span<float> Weights::mixer_input(size_t count) {
     auto& buffer = impl_->mixer_input;
     if (impl_->queue && impl_->queue->get_device().has(sycl::aspect::usm_host_allocations)) {
@@ -909,6 +909,9 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
     auto& output = impl_->output;
     if (!input || input->size() < x.size()) input.emplace(queue, x.size());
     if (!output || output->size() < std::min(batch, rows)) output.emplace(queue, std::min(batch, rows));
+    // Small single-chunk projections (including the sparse indexer)
+    // can use the same host USM readback as the fused blocks.
+    auto* host = rows <= 2048 && rows <= batch ? impl_->decode_target(1, rows) : nullptr;
     try {
         queue.memcpy(input->data(), x.data(), x.size() * sizeof(float));
         const auto fixed = impl_->resident.find(t.data);
@@ -919,9 +922,11 @@ Vec Weights::mul(const std::string& name, const Vec& x, int expert) {
             const auto* device = fixed == impl_->resident.end()
                 ? impl_->matrix(src, bytes).data()
                 : fixed->second.data() + (src - t.data);
-            tintero::intel::project(queue, t.info->type, x.size(), {device, bytes}, *input, *output, n,
+            tintero::intel::project(queue, t.info->type, x.size(), {device, bytes}, *input,
+                                     {host ? host : output->data(), n}, n,
                                      {.subgroup32 = impl_->subgroup32});
-            queue.memcpy(result.data() + start, output->data(), n * sizeof(float)).wait_and_throw();
+            if (host) impl_->read_result(result, host, true);
+            else queue.memcpy(result.data() + start, output->data(), n * sizeof(float)).wait_and_throw();
         }
     } catch (...) {
         // Drain pending copies before the caller can release x or result.

@@ -149,17 +149,21 @@ struct Mixer {
 #endif
 
     Mix read(Weights& weights, const Vec& residual) const {
+#ifdef TINTERO_SYCL
+        if (merged && !plain) {
+            auto input = weights.mixer_input(residual.size());
+            normalize(residual, input.data());
+            Mix result;
+            if (weights.mix_streams(down, up, input, width, 1, result.hidden)) {
+                result.inject.assign(result.hidden.begin() + width, result.hidden.end());
+                result.hidden.resize(width);
+                return result;
+            }
+        }
+#endif
         Vec normalized(residual.size());
         normalize(residual, normalized.data());
         if (plain) return {std::move(normalized), Vec{1.0f}};
-#ifdef TINTERO_SYCL
-        Mix result;
-        if (merged && weights.mix_streams(down, up, normalized, width, 1, result.hidden)) {
-            result.inject.assign(result.hidden.begin() + width, result.hidden.end());
-            result.hidden.resize(width);
-            return result;
-        }
-#endif
         const float mean = 1.0f / streams;
         Vec low = weights.mul(down, normalized);
         Vec scatter;
