@@ -501,7 +501,7 @@ bool dense_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, 
 
 sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                     std::span<const uint8_t> weights, const DeviceBuffer<float>& input,
-                    DeviceBuffer<float>& output, size_t rows, const Routes& routes) {
+                    std::span<float> output, size_t rows, const Routes& routes) {
     int block, bytes;
     if (!strata::block_geometry(type, block, bytes) || !rows || rows > INT32_MAX ||
         !width || width > INT32_MAX || width % block ||

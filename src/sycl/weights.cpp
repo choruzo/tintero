@@ -253,6 +253,18 @@ struct Weights::Impl {
                                                    .prompt = batch > 1});
     }
 
+    void project_result(const Tensor& t, const DeviceBuffer<uint8_t>& w,
+                        const DeviceBuffer<float>& src, Vec& result, size_t batch) {
+        if (auto* host = decode_target(batch, result.size())) {
+            tintero::intel::project(*queue, t.info->type, t.width, {w.data(), w.size()},
+                                    src, {host, result.size()}, t.rows, {.subgroup32 = subgroup32});
+            read_result(result, host, true);
+        } else {
+            project(t, w, src, *output, batch);
+            read_result(result, output->data(), false);
+        }
+    }
+
     bool cached_matrix(const Tensor& t) const {
         auto hit = index.find(t.data);
         return hit != index.end() && hit->second->buffer.size() == t.total_bytes;
@@ -394,8 +406,7 @@ bool Weights::attention_block(const std::string& prefix, const Vec& x,
             }
             t = end;
         }
-        impl_->project(out, wo, *impl_->input, *impl_->output, batch);
-        q.memcpy(output.data(), impl_->output->data(), output.size() * sizeof(float)).wait_and_throw();
+        impl_->project_result(out, wo, *impl_->input, output, batch);
     } catch (...) {
         q.wait();
         throw;
@@ -456,8 +467,7 @@ bool Weights::recurrent_block(const std::string& prefix, PromptInput x,
         } else {
             state->step(q, key_heads, heads, eps, impl_->gate->data(), impl_->up->data(), impl_->activated->data());
         }
-        impl_->project(out, wo, *impl_->activated, *impl_->output, batch);
-        q.memcpy(output.data(), impl_->output->data(), output.size() * sizeof(float)).wait_and_throw();
+        impl_->project_result(out, wo, *impl_->activated, output, batch);
     } catch (...) {
         q.wait();
         throw;

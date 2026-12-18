@@ -170,6 +170,15 @@ void check(sycl::queue& queue, uint32_t type, size_t width, size_t rows,
     std::vector<float> actual(rows);
     queue.memcpy(actual.data(), result.data(), rows * sizeof(float)).wait_and_throw();
     if (tintero::intel::supports_subgroup32(queue.get_device()) &&
+        queue.get_device().has(sycl::aspect::usm_host_allocations)) {
+        using Allocator = sycl::usm_allocator<float, sycl::usm::alloc::host>;
+        std::vector<float, Allocator> host(rows, Allocator(queue));
+        tintero::intel::project(queue, type, width, {weights.data(), weights.size()}, input,
+                                host, rows, {.subgroup32 = true}).wait_and_throw();
+        if (std::memcmp(host.data(), actual.data(), rows * sizeof(float)))
+            throw std::runtime_error("Host USM projection differs from device result");
+    }
+    if (tintero::intel::supports_subgroup32(queue.get_device()) &&
         queue.get_device().get_info<sycl::info::device::max_work_group_size>() >= 256) {
         // Every column has a different input. Check against independent
         // projections, including the wide mixers and partial final strides.

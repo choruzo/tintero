@@ -77,8 +77,15 @@ struct ExpertGroups {
 };
 
 // One row-major matrix per expert. The default selects a single dense matrix.
+// Output must be USM accessible from the queue until the event completes.
 sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                     std::span<const uint8_t> weights, const DeviceBuffer<float>& input,
-                    DeviceBuffer<float>& output, size_t rows, const Routes& routes = {});
+                    std::span<float> output, size_t rows, const Routes& routes = {});
+
+inline sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
+                           std::span<const uint8_t> weights, const DeviceBuffer<float>& input,
+                           DeviceBuffer<float>& output, size_t rows, const Routes& routes = {}) {
+    return project(queue, type, width, weights, input, {output.data(), output.size()}, rows, routes);
+}
 
 } // namespace tintero::intel
