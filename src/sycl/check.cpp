@@ -388,6 +388,7 @@ int main(int argc, char** argv) try {
         fixture(queue, qwen4::QUANT_Q5_K, 36);
         fixture(queue, qwen4::QUANT_IQ4_XS, 36);
         fixture(queue, qwen4::QUANT_Q6_K);
+        fixture(queue, qwen4::QUANT_Q6_K, 36);
         fixture(queue, qwen4::QUANT_IQ3_XXS);
     } else {
         check_file(queue, argv[first], argv[first+1]);

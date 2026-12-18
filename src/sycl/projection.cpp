@@ -188,8 +188,17 @@ std::array<Dots<N>, Rows> iq_dot(const uint8_t* p, size_t stride,
 template<qwen4::Quant quant>
 std::array<float, 8> k_values(const uint8_t* p, size_t lane) {
     std::array<float, 8> w;
-    const float d = qwen4::half_at(p);
-    if constexpr (quant == qwen4::QUANT_IQ4_XS) {
+    const float d = qwen4::half_at(p + (quant == qwen4::QUANT_Q6_K ? 208 : 0));
+    if constexpr (quant == qwen4::QUANT_Q6_K) {
+        // Each 128-channel half has four groups sharing the same high byte.
+#pragma unroll
+        for (size_t g = 0; g < 8; ++g) {
+            const int lo = (p[(g / 4) * 64 + (g % 2) * 32 + lane] >> (4 * ((g / 2) % 2))) & 15;
+            const int hi = (p[128 + (g / 4) * 32 + lane] >> (2 * (g % 4))) & 3;
+            const int scale = int8_t(p[192 + 2 * g + lane / 16]);
+            w[g] = d * scale * ((lo | (hi << 4)) - 32);
+        }
+    } else if constexpr (quant == qwen4::QUANT_IQ4_XS) {
         const int high = p[2] | (p[3] << 8);
 #pragma unroll
         for (int g = 0; g < 8; ++g) {
@@ -267,7 +276,8 @@ sycl::event k_prompt(sycl::queue& queue, const uint8_t* data, const float* input
                      size_t width, size_t rows, size_t stride, size_t tokens) {
     namespace ex = sycl::ext::oneapi::experimental;
     constexpr size_t height = 4, columns = 8;
-    constexpr size_t bytes = quant == qwen4::QUANT_Q4_K ? 144 : quant == qwen4::QUANT_Q5_K ? 176 : 136;
+    constexpr size_t bytes = quant == qwen4::QUANT_Q4_K ? 144 : quant == qwen4::QUANT_Q5_K ? 176 :
+                             quant == qwen4::QUANT_Q6_K ? 210 : 136;
     return queue.parallel_for(sycl::nd_range<2>({tokens / columns, rows / height * 32}, {1, 32}),
                               ex::properties{sycl::ext::intel::experimental::grf_size<256>},
                               [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
@@ -484,7 +494,8 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                 !qwen4::Weights::is_prompt_batch(n) || matrices != 1)
                 throw std::invalid_argument("Invalid SYCL prompt projection");
 #ifdef SYCL_EXT_INTEL_GRF_SIZE
-            if constexpr (quant == qwen4::QUANT_Q4_K || quant == qwen4::QUANT_Q5_K || quant == qwen4::QUANT_IQ4_XS) {
+            if constexpr (quant == qwen4::QUANT_Q4_K || quant == qwen4::QUANT_Q5_K ||
+                          quant == qwen4::QUANT_Q6_K || quant == qwen4::QUANT_IQ4_XS) {
                 namespace ex = sycl::ext::oneapi::experimental;
                 if (n % 8 == 0 && rows % 4 == 0 &&
                     queue.get_device().ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21)) {
