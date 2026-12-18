@@ -2173,3 +2173,36 @@ slightly faster during that trial. We kept the original grid.
 A separate activation layout experiment and a two-row SIMD16 variant
 changed the output IDs and were rejected. The logs and source
 snapshots are under `benchmarks/b50-iq-b4b727b4/` on the Intel host.
+
+#### Four-row reductions for the router and mixers
+
+Commit `481c5c16` uses each input across four rows of the wide
+Q8_0, F32 and BF16 projections on Battlemage G21 during prefill.
+The eight 32-lane subgroups share at most 1 KiB of local memory.
+One work-group barrier covers all the dots. Each output combines
+the eight partial sums at distances four, two and one. A standalone
+probe reproduced this order for all 256 random work-groups tested.
+The single-token path and the fallback for odd row counts are unchanged.
+
+The event profiles on the padded 1,024-token question gave these
+two-run means, in µs per input across the model.
+
+| Projection | Original | Four rows | Four rows with shared partial sums |
+| --- | ---: | ---: | ---: |
+| Q8_0 mixer, 8,192 × 260 | 297 | 237 | 186 |
+| F32 MoE router, 2,048 × 256 | 61 | | 22 |
+
+The Q6_K output projections in `b935513b` use the four-row,
+eight-token dense tile. The 4,096 × 2,048 matrices fell from 104
+to 72 µs per input in isolation. The checker now exercises even
+and odd row counts, a final partial 256-lane stride, the full
+mixer and router shapes, BF16 controls and tiled Q6_K.
+
+The combined build passed the CPU (3/3) and GPU (4/4) suites,
+including the 770-token XMX case. All 19,865,600 FP32 logits from
+the 20/32 and 2,048/48 checks matched byte for byte. Three warm
+1,024-token runs gave 287.81, 286.33 and 286.66 tok/s compared with
+269.03, 270.03 and 273.51 on a second series with the installed engine.
+The first cold 32,721-input document took 122.103 s (267.98 tok/s),
+with 1,051.84 MiB read and all 48 output IDs matching. The two
+installed controls took 128.543 and 128.500 seconds.
