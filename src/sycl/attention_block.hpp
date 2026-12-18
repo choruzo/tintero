@@ -91,7 +91,7 @@ struct SyclAttentionState {
         });
 
         constexpr size_t lanes = 32;
-        const bool tiled = subgroup32 && (heads / kv_heads) % 4 == 0 && pitch >= 256;
+        const bool tiled = subgroup32 && (heads / kv_heads) % 4 == 0 && pitch >= (batch == 1 ? 16 : 256);
         if (tiled) {
             // Reuse a key across query heads and each query across
             // consecutive selections. Preserve each lane's channel order.

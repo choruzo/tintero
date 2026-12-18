@@ -376,11 +376,11 @@ template<qwen4::Quant quant>
 sycl::event dense_rows(sycl::queue& queue, const uint8_t* data, const float* x, float* y,
                        size_t width, size_t rows, size_t stride) {
     constexpr bool q8 = quant == qwen4::QUANT_Q8_0;
-    constexpr size_t height = q8 ? 2 : 4;
+    constexpr size_t height = quant == qwen4::QUANT_IQ4_XS ? 4 : 2;
     constexpr size_t bytes = quant == qwen4::QUANT_Q4_K ? 144 : quant == qwen4::QUANT_Q5_K ? 176 : 136;
     return queue.parallel_for(sycl::nd_range<1>(rows / height * 32, 32),
                               [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-        const size_t lane = it.get_local_id(0), row = it.get_group(0) * height;
+        const unsigned lane = it.get_local_id(0), row = it.get_group(0) * height;
         float sums[height] = {};
         if constexpr (q8) {
             // The rank-256 mixer has eight blocks per row.
@@ -662,7 +662,8 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             const auto* first = data + size_t(routes.ids[0]) * rows * stride;
             if constexpr (quant == qwen4::QUANT_Q4_K || quant == qwen4::QUANT_Q5_K ||
                           quant == qwen4::QUANT_IQ4_XS) {
-                if (rows % 4 == 0) {
+                constexpr size_t height = quant == qwen4::QUANT_IQ4_XS ? 4 : 2;
+                if (rows % height == 0) {
                     done = dense_rows<quant>(queue, first, inputs, y, width, rows, stride);
                     return;
                 }
