@@ -328,13 +328,12 @@ bool dense_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, 
             });
             return true;
         }
-        // Reuse a column load across four adjacent output rows. Short
-        // tiles keep the register footprint down on the B50. Odd shapes
-        // use the generic per-slot kernel below.
+        // Reuse a column load across four adjacent output rows.
+        // Odd shapes use the generic per-slot kernel below.
         constexpr size_t height = 4;
         if (rows % height) return false;
-        done = queue.parallel_for(sycl::nd_range<2>({tiles, rows / height * 32}, {1, 32}),
-                                  [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+        const sycl::nd_range<2> range({tiles, rows / height * 32}, {1, 32});
+        auto kernel = [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
             const size_t row = it.get_group(1) * height, lane = it.get_local_id(1), start = it.get_group(0) * n;
             Dots<n> acc[height];
             for (size_t j = lane; j < width; j += 32) {
@@ -357,7 +356,16 @@ bool dense_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, 
                     if (!lane) y[(start + t) * rows + row + r] = v;
                 }
             }
-        });
+        };
+#ifdef SYCL_EXT_INTEL_GRF_SIZE
+        if constexpr (q8 && n == 16) {
+            namespace ex = sycl::ext::oneapi::experimental;
+            done = queue.parallel_for(range, ex::properties{sycl::ext::intel::experimental::grf_size<256>}, kernel);
+        } else
+#endif
+        {
+            done = queue.parallel_for(range, kernel);
+        }
         return true;
     }
     if constexpr (quant == qwen4::QUANT_Q4_K || quant == qwen4::QUANT_Q5_K ||
@@ -426,6 +434,16 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             auto submit = [&]<size_t columns>() {
                 return dense_prompt<quant, columns>(queue, data, inputs, y, width, rows, stride, n / columns, done);
             };
+#ifdef SYCL_EXT_INTEL_GRF_SIZE
+            // A 4x16 Q8 tile requires 64 accumulators per lane. Keep
+            // the 256-lane mixer reduction on its original small tiles.
+            if constexpr (quant == qwen4::QUANT_Q8_0) {
+                namespace ex = sycl::ext::oneapi::experimental;
+                if (n >= 16 && rows % 4 == 0 && !(width >= 4096 && rows <= 512) &&
+                    queue.get_device().ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21) &&
+                    submit.template operator()<16>()) return;
+            }
+#endif
             constexpr bool small_tile = quant == qwen4::QUANT_Q8_0 || quant == qwen4::QUANT_BF16 ||
                                         quant == qwen4::QUANT_F32;
             if (n == 4 ? submit.template operator()<4>() :

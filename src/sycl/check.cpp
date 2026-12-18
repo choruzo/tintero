@@ -366,6 +366,7 @@ int main(int argc, char** argv) try {
         check_half_scales(queue);
         check_routes(queue);
         fixture(queue, qwen4::QUANT_Q8_0);
+        fixture(queue, qwen4::QUANT_Q8_0, 36);
         fixture(queue, qwen4::QUANT_Q4_K);
         // Exercise four-row prompt tiles as well as the odd-height fallback.
         fixture(queue, qwen4::QUANT_Q4_K, 36);
