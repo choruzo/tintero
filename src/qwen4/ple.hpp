@@ -6,7 +6,18 @@
 
 namespace qwen4 {
 
+#ifdef TINTERO_SYCL
+struct PleInputs {
+    int position = 0;
+    std::vector<int> tokens;
+    Vec values;
+};
+#endif
+
 struct PleState {
+#ifdef TINTERO_SYCL
+    PleInputs prepared;
+#endif
     int next_position = 0;
     int64_t eos = 0;
     size_t width = 0;
@@ -24,6 +35,8 @@ struct PleState {
 Vec ple(Weights& weights, int layer, const Vec& hidden, int token, int position, PleState& state);
 
 #ifdef TINTERO_SYCL
+PleInputs prepare_ple(Weights& weights, const PleState& state,
+                      std::span<const int> tokens, bool background);
 bool ple_batch(Weights& weights, int layer, std::vector<Vec>& hidden, std::span<const int> tokens,
                int position, PleState& state);
 #endif

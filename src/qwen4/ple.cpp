@@ -7,6 +7,7 @@
 #include <cmath>
 #include <span>
 #include <stdexcept>
+#include <utility>
 
 namespace qwen4 {
 namespace {
@@ -177,6 +178,25 @@ Vec ple(Weights& w, int layer, const Vec& hidden, int token, int position, PleSt
 }
 
 #ifdef TINTERO_SYCL
+PleInputs prepare_ple(Weights& w, const PleState& s, std::span<const int> tokens, bool background) {
+    const size_t n = tokens.size();
+    PleInputs result{s.next_position, {tokens.begin(), tokens.end()}, Vec(n * s.width)};
+    // Each hash sees the saved history followed by earlier tokens in
+    // this chunk. Only the ordered convolution below advances the state.
+    auto lookup = [&](size_t t) {
+        require(tokens[t] >= 0, "invalid text token");
+        const auto embedding = hash_embedding(w, s, tokens[t], s.previous_tokens, tokens.first(t));
+        std::copy(embedding.begin(), embedding.end(), result.values.begin() + t * s.width);
+    };
+    // A worker blocked on storage must not hold up the prompt task arena.
+    if (background) {
+        for (size_t t = 0; t < n; ++t) lookup(t);
+    } else {
+        tintero::intel::for_prompt_tokens(n, lookup);
+    }
+    return result;
+}
+
 bool ple_batch(Weights& w, int layer, std::vector<Vec>& hidden, std::span<const int> tokens,
                int position, PleState& s) {
     const auto n = tokens.size();
@@ -188,14 +208,13 @@ bool ple_batch(Weights& w, int layer, std::vector<Vec>& hidden, std::span<const 
             w.dims(prefix + "value.weight") == std::vector<int64_t>{int64_t(s.width), int64_t(s.width)},
             "invalid projections");
 
-    // Each hash sees the saved history followed by earlier tokens in
-    // this chunk. Only the ordered convolution below advances the state.
-    Vec inputs(n * s.width), keys, values;
-    tintero::intel::for_prompt_tokens(n, [&](size_t t) {
-        require(tokens[t] >= 0, "invalid text token");
-        const auto embedding = hash_embedding(w, s, tokens[t], s.previous_tokens, tokens.first(t));
-        std::copy(embedding.begin(), embedding.end(), inputs.begin() + t * s.width);
-    });
+    // A caller can supply a different suffix on the next prefill call.
+    auto prepared = std::move(s.prepared);
+    if (prepared.position != position ||
+        !std::equal(tokens.begin(), tokens.end(), prepared.tokens.begin(), prepared.tokens.end()))
+        prepared = prepare_ple(w, s, tokens, false);
+    const auto& inputs = prepared.values;
+    Vec keys, values;
     if (!w.mul_batch(prefix + "key.weight", inputs, keys) ||
         !w.mul_batch(prefix + "value.weight", inputs, values)) return false;
 

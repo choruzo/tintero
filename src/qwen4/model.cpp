@@ -6,6 +6,7 @@
 #include "recurrent.hpp"
 #ifdef TINTERO_SYCL
 #include "sycl/prompt_parallel.hpp"
+#include <future>
 #endif
 
 #include <algorithm>
@@ -359,6 +360,9 @@ size_t Model::prefill(std::span<const int> tokens) {
     Vec normalized, packed;
     std::vector<Vec> residuals(n);
     for (size_t t = 0; t < n; ++t) residuals[t] = m.embed_token(tokens[t]);
+    const auto next_size = std::bit_floor(std::min(tokens.size() - n, Weights::prompt_batch));
+    std::future<PleInputs> next_inputs;
+    PleState* pending = nullptr;
     // Cross-token dependencies are local to one layer. Keep each layer's
     // causal operations in token order, sharing its dense weights across n.
     for (int i = 0; i < static_cast<int>(m.layers.size()); ++i) {
@@ -366,6 +370,15 @@ size_t Model::prefill(std::span<const int> tokens) {
         if (layer.has_ple && !ple_batch(m.weights, i, residuals, tokens.first(n), m.position, layer.ple_state)) {
             for (size_t t = 0; t < n; ++t)
                 residuals[t] = ple(m.weights, i, residuals[t], tokens[t], m.position + t, layer.ple_state);
+        }
+        // PLE hashes depend only on token history. Read the next chunk
+        // while the remaining layers run, joining before the prompt can expire.
+        if (layer.has_ple && next_size >= 16) {
+            pending = &layer.ple_state;
+            const auto next = tokens.subspan(n, next_size);
+            next_inputs = std::async([&m, pending, next] {
+                return prepare_ple(m.weights, *pending, next, true);
+            });
         }
         auto mixes = layer.attention_mixer.read_batch(m.weights, residuals, normalized, packed);
         auto apply = [&](const std::vector<Mix>& batch, auto project, auto single) {
@@ -392,6 +405,7 @@ size_t Model::prefill(std::span<const int> tokens) {
               [&](const Vec& x) { return moe_batch(m.weights, i, x, n); },
               [&](const Vec& x, size_t) { return moe(m.weights, i, x); });
     }
+    if (pending) pending->prepared = next_inputs.get();
     m.position += n;
     return n;
 }
