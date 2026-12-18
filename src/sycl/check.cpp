@@ -376,6 +376,7 @@ int main(int argc, char** argv) try {
         check_routes(queue);
         fixture(queue, qwen4::QUANT_Q8_0);
         fixture(queue, qwen4::QUANT_Q8_0, 36);
+        fixture(queue, qwen4::QUANT_Q8_0, 36, 8);
         // Wide mixer tiles, an incomplete 256-lane stride and an odd row count.
         fixture(queue, qwen4::QUANT_Q8_0, 260, 256);
         fixture(queue, qwen4::QUANT_Q8_0, 12, 129);

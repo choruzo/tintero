@@ -369,9 +369,13 @@ sycl::event wide_prompt(sycl::queue& queue, const uint8_t* data, const float* in
 }
 
 // The first work-group dimension covers independent column tiles in a prompt chunk.
-template<qwen4::Quant quant, size_t n>
+template<qwen4::Quant quant, size_t n, bool mixer_up = false>
 bool dense_prompt(sycl::queue& queue, const uint8_t* data, const float* inputs, float* y,
-                  size_t width, size_t rows, size_t stride, size_t tiles, sycl::event& done) {
+                  size_t input_width, size_t rows, size_t row_bytes, size_t tiles, sycl::event& done) {
+    // The rank-256 Q8_0 mixer has exactly eight 34-byte blocks per row.
+    static_assert(!mixer_up || quant == qwen4::QUANT_Q8_0);
+    const size_t width = mixer_up ? 256 : input_width;
+    const size_t stride = mixer_up ? 8 * 34 : row_bytes;
     constexpr bool q8 = quant == qwen4::QUANT_Q8_0;
     constexpr bool control = quant == qwen4::QUANT_F32 || quant == qwen4::QUANT_BF16;
     if constexpr (q8 || control) {
@@ -515,8 +519,12 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
             if constexpr (quant == qwen4::QUANT_Q8_0) {
                 namespace ex = sycl::ext::oneapi::experimental;
                 if (n >= 16 && rows % 4 == 0 && !(width >= 4096 && rows <= 512) &&
-                    queue.get_device().ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21) &&
-                    submit.template operator()<16>()) return;
+                    queue.get_device().ext_oneapi_architecture_is(ex::architecture::intel_gpu_bmg_g21)) {
+                    if (width == 256) {
+                        if (dense_prompt<quant, 16, true>(queue, data, inputs, y, width, rows, stride, n / 16, done))
+                            return;
+                    } else if (submit.template operator()<16>()) return;
+                }
             }
 #endif
             constexpr bool small_tile = quant == qwen4::QUANT_Q8_0 || quant == qwen4::QUANT_BF16 ||
