@@ -336,11 +336,27 @@ struct Model::Impl {
             if (layer.has_ple) {
                 residual = ple(weights, i, residual, token, position, layer.ple_state);
             }
-            const Mix mixer = layer.attention_mixer.read(weights, residual);
-            const Vec attention_output = layer.is_recurrent
-                ? recurrent(weights, i, mixer.hidden, layer.recurrence)
-                : attention(weights, i, mixer.hidden, position, layer.kv);
-            combine(residual, attention_output, mixer.inject);
+#ifdef TINTERO_SYCL
+            const auto& a = layer.attention_mixer;
+            auto run_recurrent = [&] {
+                if (!layer.is_recurrent || !a.merged || !weights.can_batch()) return false;
+                auto input = weights.mixer_input(residual.size());
+                a.normalize(residual, input.data());
+                Vec inject;
+                Vec output = weights.mix_recurrent(i, a.down, a.up, input, width, layer.recurrence, inject);
+                if (output.empty()) return false;
+                combine(residual, output, inject);
+                return true;
+            };
+            if (!run_recurrent())
+#endif
+            {
+                const Mix mixer = layer.attention_mixer.read(weights, residual);
+                const Vec attention_output = layer.is_recurrent
+                    ? recurrent(weights, i, mixer.hidden, layer.recurrence)
+                    : attention(weights, i, mixer.hidden, position, layer.kv);
+                combine(residual, attention_output, mixer.inject);
+            }
 
 #ifdef TINTERO_SYCL
             const auto& f = layer.ffn_mixer;

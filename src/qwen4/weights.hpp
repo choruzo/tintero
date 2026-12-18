@@ -89,6 +89,8 @@ public:
         PromptInput(const Vec& v, size_t count = 0) : host(v), resident(count) {}
         size_t size() const { return resident ? resident : host.size(); }
     };
+    Vec mix_recurrent(int layer, const std::string& down, const std::string& up,
+                      std::span<const float> normalized, size_t width, struct RecurrentState& state, Vec& inject);
     void download_mixer(Vec& hidden, size_t count);
     bool recurrent_block(const std::string& prefix, PromptInput x,
                          size_t key_heads, size_t heads, float eps,
@@ -178,7 +180,8 @@ private:
         Vec logits;
     };
     bool mix(const std::string& down, const std::string& up, std::span<const float> x,
-             size_t width, size_t batch, Vec& result, bool keep_hidden, Router* router);
+             size_t width, size_t batch, Vec& result, bool keep_hidden, Router* router,
+             float* deferred_factors = nullptr);
     Vec routed(const std::string& prefix, PromptInput hidden, size_t n, const Vec& logits);
     // Batched or resident input has already been uploaded by the router.
     ExpertBatch expert_batch(const std::string& prefix, PromptInput x,

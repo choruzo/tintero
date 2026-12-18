@@ -2,6 +2,7 @@
 #include "intel_device.hpp"
 #include "projection.hpp"
 #include "recurrent.hpp"
+#include "qwen4/recurrent.hpp"
 #include "qwen4/weight_file.hpp"
 
 #include <cmath>
@@ -560,7 +561,8 @@ bool Weights::mix_streams(const std::string& down, const std::string& up,
 }
 
 bool Weights::mix(const std::string& down, const std::string& up, std::span<const float> x,
-                  size_t width, size_t batch, Vec& result, bool keep_hidden, Router* router) {
+                  size_t width, size_t batch, Vec& result, bool keep_hidden, Router* router,
+                  float* deferred_factors) {
     if (batch != 1 && (!is_prompt_batch(batch) || !can_batch() || x.size() % batch)) return false;
     if (!impl_->queue || !width || x.empty() || x.size() % width) return false;
     const auto& a = impl_->get(down);
@@ -601,7 +603,7 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
     auto* host = keep_hidden ? nullptr : impl_->decode_target(batch, batch * stride);
     auto* dst = host ? host : output->data();
     auto* logits = gate ? impl_->decode_target(1, gate->rows + streams) : nullptr;
-    auto* factors = gate ? logits + gate->rows : dst + batch * width;
+    auto* factors = deferred_factors ? deferred_factors : gate ? logits + gate->rows : dst + batch * width;
     try {
         q.memcpy(input->data(), x.data(), x.size() * sizeof(float));
         impl_->project_cached(a, *input, *low, batch);
@@ -622,6 +624,7 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
             }
             dst[t * width + col] = sum * mean;
         });
+        if (deferred_factors) return true;
         if (gate) {
             const auto& w = impl_->cached_weights(*gate);
             tintero::intel::project(q, gate->info->type, width, {w.data(), w.size()}, *output,
@@ -636,6 +639,41 @@ bool Weights::mix(const std::string& down, const std::string& up, std::span<cons
         throw;
     }
     return true;
+}
+
+// Keep the mixed vector on the in-order queue. The recurrent output
+// occupies the first width host floats, followed by the injection factors.
+// The output readback synchronizes both writes.
+Vec Weights::mix_recurrent(int layer, const std::string& down, const std::string& up,
+                           std::span<const float> normalized, size_t width, RecurrentState& state, Vec& inject) {
+    if (!state.device_memory || !impl_->decode_output || !width || normalized.size() % width) return {};
+    const auto prefix = "blk." + std::to_string(layer) + ".";
+    if (!has(prefix + "attn_qkv_gate.weight") || !has(prefix + "ssm_beta_alpha.weight")) return {};
+    const auto& qkv = impl_->get(prefix + "attn_qkv_gate.weight");
+    const auto& ba = impl_->get(prefix + "ssm_beta_alpha.weight");
+    const auto& out = impl_->get(prefix + "ssm_out.weight");
+    if (!impl_->cached_matrix(qkv) || !impl_->cached_matrix(ba) || !impl_->cached_matrix(out)) return {};
+
+    // Size all shared scratch before the mixer borrows any of it.
+    impl_->reserve(impl_->gate, qkv.rows);
+    impl_->reserve(impl_->up, ba.rows);
+    impl_->reserve(impl_->activated, out.width);
+    const size_t streams = normalized.size() / width;
+    auto* factors = impl_->decode_target(1, width + streams) + width;
+    if (!mix(down, up, normalized, width, 1, inject, true, nullptr, factors)) return {};
+    try {
+        const Vec empty;
+        Vec output = recurrent_batch(*this, layer, PromptInput(empty, width), state, 1);
+        if (output.empty()) {
+            impl_->queue->wait_and_throw();
+            return {};
+        }
+        std::copy_n(factors, streams, inject.data());
+        return output;
+    } catch (...) {
+        impl_->queue->wait();
+        throw;
+    }
 }
 
 void Weights::download_mixer(Vec& hidden, size_t count) {
