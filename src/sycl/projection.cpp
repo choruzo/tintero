@@ -88,8 +88,10 @@ std::array<float, 8> iq_values(const uint8_t* p, unsigned lane) {
     float d, delta = 0;
     if constexpr (quant == qwen4::QUANT_IQ3_S) {
         const unsigned h = p[66 + group] >> (2 * sub);
-        lo = h_iq3s_grid[p[2 + 2 * lane] | ((h & 1) << 8)];
-        hi = h_iq3s_grid[p[3 + 2 * lane] | ((h & 2) << 7)];
+        uint16_t codes;
+        std::memcpy(&codes, p + 2 + 2 * lane, sizeof(codes));
+        lo = h_iq3s_grid[(codes & 255) | ((h & 1) << 8)];
+        hi = h_iq3s_grid[(codes >> 8) | ((h & 2) << 7)];
         signs = p[74 + lane];
         const unsigned sc = (p[106 + group / 2] >> (4 * (group % 2))) & 15;
         d = qwen4::half_at(p) * float(1 + 2 * sc);
@@ -368,27 +370,39 @@ sycl::event wide_prompt(sycl::queue& queue, const uint8_t* data, const float* in
     });
 }
 
-// Four adjacent dense rows share the input channels. Each lane keeps
+// Adjacent dense rows share the input channels. Each lane keeps
 // the same channel order and subgroup reduction as the single-row path.
 template<qwen4::Quant quant>
 sycl::event dense_rows(sycl::queue& queue, const uint8_t* data, const float* x, float* y,
                        size_t width, size_t rows, size_t stride) {
-    constexpr size_t height = 4;
+    constexpr bool q8 = quant == qwen4::QUANT_Q8_0;
+    constexpr size_t height = q8 ? 2 : 4;
     constexpr size_t bytes = quant == qwen4::QUANT_Q4_K ? 144 : quant == qwen4::QUANT_Q5_K ? 176 : 136;
     return queue.parallel_for(sycl::nd_range<1>(rows / height * 32, 32),
                               [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
         const size_t lane = it.get_local_id(0), row = it.get_group(0) * height;
         float sums[height] = {};
+        if constexpr (q8) {
+            // The rank-256 mixer has eight blocks per row.
+#pragma unroll
+            for (unsigned j = lane; j < 256; j += 32) {
+                const float v = x[j];
+#pragma unroll
+                for (size_t r = 0; r < height; ++r)
+                    sums[r] += qwen4::unpack<quant>(data + (row + r) * (8 * 34), j) * v;
+            }
+        } else {
 #pragma unroll 1
-        for (size_t b = 0; b < width / 256; ++b) {
-            float xs[8];
+            for (size_t b = 0; b < width / 256; ++b) {
+                float xs[8];
 #pragma unroll
-            for (size_t j = 0; j < 8; ++j) xs[j] = x[b * 256 + j * 32 + lane];
+                for (size_t j = 0; j < 8; ++j) xs[j] = x[b * 256 + j * 32 + lane];
 #pragma unroll
-            for (size_t r = 0; r < height; ++r) {
-                const auto w = k_values<quant>(data + (row + r) * stride + b * bytes, lane);
+                for (size_t r = 0; r < height; ++r) {
+                    const auto w = k_values<quant>(data + (row + r) * stride + b * bytes, lane);
 #pragma unroll
-                for (size_t j = 0; j < 8; ++j) sums[r] += w[j] * xs[j];
+                    for (size_t j = 0; j < 8; ++j) sums[r] += w[j] * xs[j];
+                }
             }
         }
 #pragma unroll
@@ -653,7 +667,13 @@ sycl::event project(sycl::queue& queue, uint32_t type, size_t width,
                     return;
                 }
             }
-            if constexpr (q8 || quant == qwen4::QUANT_Q6_K) {
+            if constexpr (q8) {
+                if (width == 256 && rows % 2 == 0) {
+                    done = dense_rows<quant>(queue, first, inputs, y, width, rows, stride);
+                    return;
+                }
+            }
+            if constexpr (q8 || quant == qwen4::QUANT_Q6_K || quant == qwen4::QUANT_BF16) {
                 constexpr size_t channels = q8 ? 256 : 2048;
                 if (width == channels) {
                     done = fixed_dot<quant, channels, lanes>(queue, first, inputs, y, rows);
