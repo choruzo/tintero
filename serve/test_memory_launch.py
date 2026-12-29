@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 from serve import server
 from serve.memory import calibration, lease, profile
-from serve.memory.launch import Cancelled, DrainFailed
+from serve.memory.launch import Attempt, Cancelled, DrainFailed
 from serve.memory.policy import replay
 from serve.test_memory_calibration import CARD
 from serve.test_memory_mini import EDIT, TEAM
@@ -38,12 +38,12 @@ width = int(env["IK2_BATCH"])
 failure = env.get("FAKE", "") if candidate else env.get("BASE", "")
 ctx = int(sys.argv[sys.argv.index("--max-context")+1]) // width
 address = "0000:03:00.0" if failure != "device" else "0000:05:00.0"
-if prefix:
+if not prefix:
+    assert "IK2_BATCH_PREFIX_FILE" not in env
+elif failure != "legacy":
     raw = Path(env["IK2_BATCH_PREFIX_FILE"]).read_bytes()
     assert raw == b"14," * 8191 + b"16\n"
     assert env["IK2_BATCH_PREFIX_TTL"] == "64" and env["IK2_BATCH_PREFIX_POLICY"] == "lru"
-else:
-    assert "IK2_BATCH_PREFIX_FILE" not in env
 files = [str(p.readlink()) for p in Path("/proc/self/fd").glob("*") if int(p.name) > 2 and p.exists()]
 with open("calls", "a") as out:
     print(json.dumps([os.getpid(), candidate, sys.argv, dict(env), files]), file=out)
@@ -56,7 +56,7 @@ if failure == "stall": time.sleep(20)
 if failure == "malformed":
     print("READY ??", flush=True)
     time.sleep(20)
-if prefix:
+if prefix and failure != "legacy":
     print("INFO batch_prefix=%s prefix_policy=lru prefix_ttl=64 prefix_device_mib=0" % prefix)
 park = env.get("IK2_SLOT_PARK_MIB", "0")
 experts = 100 if failure=="experts" else 3072
@@ -384,17 +384,20 @@ class LaunchTest(unittest.TestCase):
     def test_fallback_exactly_once_and_after_release(self):
         for fault, reason in (("ctx", "ready_geometry"), ("device", "engine_receipt"), ("experts", "expert_placement"),
                               ("plan", "underestimated"), ("malformed", "start_failed"),
-                              ("duplicate", "start_failed"),
+                              ("duplicate", "start_failed"), ("legacy", "engine_receipt"),
                               ("die", "start_failed"), ("stall", "ready_timeout")):
-            with self.subTest(fault=fault):
+            with self.subTest(fault=fault), contextlib.ExitStack() as cleanup:
                 self.cmd[4]["FAKE"] = fault
                 controller = self.controller()
-                controller.timeout = 0.6
+                controller.timeout = 0.6 if fault == "stall" else 5
+                self.release.reset_mock()
                 self.release.side_effect = lambda pid: self.assertEqual(self.calls()[-1][0], pid)
                 e = self.start(ctrl=controller)
+                cleanup.callback(e.close)
                 self.assertTrue(e.ready())
                 self.assertEqual((e.max_context, e.multi), (10240, 4))
                 self.assertEqual(controller.last["attempts"], 2)
+                self.assertEqual(controller.last["applied"], "original")
                 self.assertEqual(controller.last["reason"], reason)
                 self.assertNotIn("batch_prefix", e.info)
                 self.assertNotIn("plan_pci", e.info)
@@ -403,8 +406,7 @@ class LaunchTest(unittest.TestCase):
                 self.assertEqual(a[2], b[2])
                 self.assertEqual(b[3], self.cmd[4] | ({"LC_CTYPE": b[3]["LC_CTYPE"]} if "LC_CTYPE" in b[3] else {}))
                 self.assertFalse(any("tintero-prefixes" in name for name in b[4]))
-                self.release.assert_called_with(a[0])
-                e.close()
+                self.release.assert_called_once_with(a[0])
 
     def test_reader_failure_drains_pending_worker(self):
         e = self.start(start=False)
@@ -523,3 +525,366 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(self.release.call_count, 2)
         with lease.claim():
             pass
+
+    def wait_for_calls(self, count, timeout=5):
+        # A fake worker opens the file before writing. Cancelling it as soon
+        # as the name exists can leave an empty or truncated JSON record.
+        path = self.root / "calls"
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if path.exists() and path.read_bytes().count(b"\n") >= count:
+                return
+            time.sleep(0.01)
+        self.fail(f"missing completed worker startup record {count}")
+
+    def test_no_retry_on_shutdown(self):
+        self.cfg, self.cmd = fixture(self.root, EDIT)
+        self.cmd[4]["FAKE"] = "stall"
+        e = self.start(start=False)
+        errors = []
+
+        def load():
+            try:
+                e.restart()
+            except (RuntimeError, ValueError, OSError) as exc:
+                errors.append(exc)
+        worker = threading.Thread(target=load)
+        worker.start()
+        self.wait_for_calls(1)
+        self.assertFalse(e.ready())
+        e.abort_start()
+        worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        self.assertIsInstance(errors[0], Cancelled)
+        self.assertFalse(e.alive())
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_failed_first_load_can_be_retried(self):
+        self.cfg, self.cmd = fixture(self.root, EDIT)
+        self.cmd[4].update(FAKE="die", BASE="die")
+        e = self.start(start=False)
+        with self.assertRaisesRegex(RuntimeError, "exited before"):
+            e.restart()
+        server.Service._end_failed_load(SimpleNamespace(engine=e, vision=None))
+        self.assertFalse(self.ctrl.cancel.is_set())
+        self.cmd[4].pop("BASE")
+        e.restart()
+        self.assertTrue(e.ready())
+        self.assertEqual(self.ctrl.last["applied"], "original")
+        self.assertTrue(self.ctrl.last["claimed"])
+        self.assertEqual(len(self.calls()), 3)
+
+    def test_cancel_between_confirm_and_publication(self):
+        e = self.start(start=False)
+        launch = self.ctrl._start
+
+        def shutdown(*args):
+            ready = launch(*args)
+            e.abort_start()
+            return ready
+        self.ctrl._start = shutdown
+        with patch.object(e, "_publish_ready", wraps=e._publish_ready) as publish, self.assertRaises(Cancelled):
+            e.restart()
+        publish.assert_not_called()
+        self.assertFalse(e.protocol_ready)
+        self.assertFalse(e.alive())
+        self.assertTrue(e.proc.stdin.closed and e.proc.stdout.closed)
+        self.release.assert_called_once_with(e.proc.pid)
+        self.assertEqual(self.ctrl.last["reason"], "cancelled")
+        self.assertIsNone(self.ctrl.last["applied"])
+        self.assertIsNone(self.ctrl.active)
+        with lease.claim():
+            pass
+
+    def test_inherited_pipe_does_not_block_restart(self):
+        e = self.start()
+        reader, proc = e._reader, e.proc
+        held = os.open(f"/proc/{proc.pid}/fd/1", os.O_WRONLY)
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+            e.restart()
+            self.assertTrue(reader.is_alive())
+            self.assertEqual(self.ctrl.last["reason"], "worker_lost")
+        finally:
+            os.close(held)
+            reader.join(timeout=3)
+        self.assertFalse(reader.is_alive())
+        self.assertTrue(proc.stdout.closed)
+        self.assertTrue(e.ready())
+
+    def test_timeout_does_not_wait_for_an_unrelated_stdout_writer(self):
+        self.cfg, self.cmd = fixture(self.root, EDIT)
+        self.cmd[4]["FAKE"] = "stall"
+        e = self.start(start=False)
+        self.ctrl.timeout = 1.0
+        errors = []
+        writer_ready = threading.Event()
+        expire = Attempt.expire
+
+        def expire_after_write(attempt):
+            # Keep the stalled worker alive until the test owns a second
+            # writer. A slow test runner may otherwise miss /proc/<pid>.
+            writer_ready.wait(timeout=10)
+            expire(attempt)
+
+        def load():
+            try:
+                e.restart()
+            except (RuntimeError, ValueError, OSError) as exc:
+                errors.append(exc)
+
+        with patch.object(Attempt, "expire", expire_after_write):
+            worker = threading.Thread(target=load)
+            worker.start()
+            try:
+                self.wait_for_calls(1)
+                proc = e.proc
+                with os.fdopen(os.open(f"/proc/{proc.pid}/fd/1", os.O_WRONLY), "wb", buffering=0) as writer:
+                    writer.write(b"NOTE partial")
+                    self.ctrl.timeout = 5
+                    writer_ready.set()
+                    worker.join(timeout=6)
+                    self.assertFalse(worker.is_alive())
+            finally:
+                writer_ready.set()
+                worker.join(timeout=6)
+        self.assertEqual(errors, [])
+        self.assertTrue(proc.stdout.closed)
+        self.assertTrue(e.ready())
+        self.assertEqual(self.ctrl.last["reason"], "ready_timeout")
+        self.assertEqual([x[1] for x in self.calls()], [True, False])
+
+    def test_handshake_leaves_next_line_for_the_reader(self):
+        self.cfg, self.cmd = fixture(self.root, EDIT)
+        self.cmd[4]["FAKE"] = "early_message"
+        e = self.start()
+        self.assertEqual(e.lines.get(timeout=3), "sample: café\n")
+
+    def test_restore_context_after_transient_contention(self):
+        e = self.start()
+        svc = SimpleNamespace(engine=e, status_lock=threading.Lock(),
+                              fifo=server.FairLock(4), unloaded=False, reload={"state": "waiting"})
+        svc._restart_with = lambda n, slots: server.Service._restart_with(svc, n, slots)
+        claim = self.ctrl._claim
+        pending = [True]
+
+        def contend(stack):
+            if pending:
+                pending.pop()
+                raise lease.Busy("first claim busy")
+            return claim(stack)
+
+        with patch.object(self.ctrl, "_claim", side_effect=contend):
+            server.Service._reload(svc, 10240, 12288)
+        self.assertEqual(svc.reload["state"], "failed")
+        self.assertIn("first claim busy", svc.reload["error"])
+        self.assertNotIn("failed too", svc.reload["error"])
+        self.assertEqual((e.max_context, e.multi), (10240, 4))
+        self.assertTrue(e.ready())
+        self.assertIs(self.ctrl.active, e.proc)
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_stop_during_context_reload_blocks_the_rollback_start(self):
+        e = self.start()
+        e.spawn[4]["BASE"] = "stall"
+        svc = SimpleNamespace(engine=e, loading=False, status_lock=threading.Lock(),
+                              fifo=server.FairLock(4), unloaded=False, reload={"state": "waiting"})
+        svc._restart_with = lambda n, slots: server.Service._restart_with(svc, n, slots)
+        worker = threading.Thread(target=server.Service._reload, args=(svc, 10240, 12288))
+        worker.start()
+        self.wait_for_calls(2)
+        server.Service.stop_loading(svc)
+        worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(svc.reload["state"], "failed")
+        self.assertFalse(e.alive())
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_stop_blocks_future_starts_but_does_not_kill_ready_process(self):
+        e = self.start()
+        server.Service.stop_loading(SimpleNamespace(engine=e, loading=False))
+        self.assertTrue(e.ready())
+        e.close()
+        with self.assertRaises(Cancelled):
+            e.restart()
+
+    def test_loss_of_original_and_competing_start(self):
+        self.samples.side_effect = lambda: replace(MACHINE, ram_usable=0)
+        e = self.start()
+        self.assertEqual(self.ctrl.last["applied"], "original")
+        e.proc.kill()
+        e.proc.wait(timeout=5)
+        self.samples.side_effect = fake_inventory
+        with lease.claim(), self.assertRaises(lease.Busy):
+            e.restart()
+        self.assertEqual(len(self.calls()), 1)
+        e.restart()
+        self.assertEqual(self.ctrl.last["reason"], "worker_lost")
+        self.assertEqual(self.ctrl.last["applied"], "original")
+        self.assertTrue(self.ctrl.last["claimed"])
+
+    @requires_catalog
+    def test_unloaded_replans_and_context_override_uses_original(self):
+        e = self.start(start=False)
+        server.unloaded_engine_facts(e, None, self.cfg)
+        self.assertEqual((e.max_context, e.multi), (10240, 4))
+        self.assertEqual((e.info["engine_kind"], e.info["cache_slots"]), ("ik2", 4))
+        self.assertFalse((self.root / "calls").exists())
+        self.samples.assert_not_called()
+        e.restart()
+        self.assertEqual(e.info["batch_prefix"], "share")
+        e.shutdown()
+        e.set_context(49152)
+        e.restart()
+        self.assertEqual(self.ctrl.last["reason"], "command")
+        self.assertNotIn("batch_prefix", e.info)
+        self.assertEqual(e.max_context, 12288)
+        e.shutdown()
+        e.set_context(40960)
+        e.restart()
+        self.assertEqual(e.info["batch_prefix"], "share")
+
+    def test_native_batch_precedence_while_unloaded(self):
+        ctrl = self.controller()
+        self.cmd[1][3] = "49152"
+        for slots in (None, "1", "4", "2"):
+            self.cmd[4].pop("IK2_CACHE_SLOTS", None)
+            if slots is not None:
+                self.cmd[4]["IK2_CACHE_SLOTS"] = slots
+            self.assertEqual(ctrl.deferred(self.cmd), (12288, 4) if slots != "2" else None)
+
+    def test_persisted_context_change_before_first_load(self):
+        # A previous /api/context changed the aggregate argument. It no
+        # longer qualifies, but the native four-way division still applies.
+        self.cmd[1][3] = "49152"
+        self.cfg["args"] = self.cmd[1]
+        e = self.start(start=False)
+        server.unloaded_engine_facts(e, None, self.cfg)
+        self.assertEqual((e.max_context, e.multi, e.info.get("cache_slots")), (12288, 4, 4))
+        e.restart()
+        self.assertEqual((e.max_context, e.multi), (12288, 4))
+        self.assertEqual(self.ctrl.last["applied"], "original")
+        self.assertEqual(self.ctrl.last["reason"], "command")
+        self.assertNotIn("batch_prefix", e.info)
+
+    def test_loss_latches_original_until_server_restart(self):
+        e = self.start()
+        e.proc.stdin.write("FAIL\n")
+        e.proc.stdin.flush()
+        e.proc.wait(timeout=5)
+        self.assertFalse(e.alive())
+        e.restart()
+        self.assertEqual(self.ctrl.last["reason"], "worker_lost")
+        self.assertNotIn("batch_prefix", e.info)
+        self.assertEqual(len(self.calls()), 2)
+        e.close()
+        e.restart()
+        self.assertEqual(self.ctrl.last["applied"], "original")
+
+    @requires_catalog
+    def test_catalog_change_and_postload_pressure(self):
+        e = self.start()
+        e.close()
+        Path(self.cfg["memory_policy"]["catalog"]).write_bytes(CATALOG.replace(b"14", b"16"))
+        e.restart()
+        self.assertEqual(self.ctrl.last["reason"], "catalog_changed")
+        self.assertEqual(self.ctrl.last["applied"], "original")
+        e.close()
+        self.cfg, self.cmd = fixture(self.root, TEAM)
+        self.samples.side_effect = [fake_inventory(), replace(MACHINE, ram_usable=0), fake_inventory()]
+        self.start()
+        self.assertEqual(self.ctrl.last["reason"], "ready_pressure")
+        self.assertEqual(self.ctrl.last["attempts"], 2)
+
+    @requires_catalog
+    def test_domain_recheck_and_permission_revocation(self):
+        # The offline cost helper is not the live worker boundary. Verify
+        # rejection before opening a foreign file even when its bytes match.
+        catalog = Path(self.cfg["memory_policy"]["catalog"])
+        foreign = self.root / ("scope-" + "0" * 64)
+        foreign.mkdir(mode=0o700)
+        other = foreign / catalog.name
+        other.write_bytes(CATALOG)
+        other.chmod(0o600)
+        with patch.dict(self.cfg["memory_policy"], {"catalog": str(other)}), \
+                patch.object(profile, "_catalog", side_effect=AssertionError):
+            e = self.start()
+            self.assertEqual(self.ctrl.last["reason"], "catalog_domain")
+            self.assertNotIn("batch_prefix", e.info)
+            e.close()
+
+        e = self.start()
+        self.assertEqual(e.info["batch_prefix"], "share")
+        e.close()
+        catalog.chmod(0o700)
+        with patch.object(profile, "_catalog", side_effect=AssertionError):
+            e.restart()
+        self.assertEqual(self.ctrl.last["reason"], "private_permissions")
+        self.assertNotIn("batch_prefix", e.info)
+        self.assertEqual([x[1] for x in self.calls()], [False, True, False])
+        self.assertIsNone(self.ctrl.last["trace"])
+        self.assertNotIn("IK2_SLOT_PARK_MIB", self.calls()[-1][3])
+
+    def test_reentry_requires_the_same_authenticated_environment(self):
+        e = self.start()
+        e.close()
+        previous = len(self.calls())
+        original = e.spawn
+        for changes in ({server.SCOPE: "f"*64}, {"IK2_SLOT_PARK_MIB": "256"}, {"IK2_BATCH": "1"}):
+            with self.subTest(field=next(iter(changes))), patch.dict(original[4], changes):
+                with self.assertRaises(ValueError):
+                    e.restart()
+                self.assertFalse(e.alive())
+        self.assertEqual(len(self.calls()), previous)
+        self.assertIs(self.cmd[4], original[4])
+
+    @requires_catalog
+    def test_sealed_input_must_match_the_authorized_catalog(self):
+        # Simulate a bad handoff at readiness, independently of the
+        # operator's still-valid private file.
+        real = os.pread
+
+        def changed(fd, count, offset):
+            raw = real(fd, count, offset)
+            return raw.replace(b"14", b"16") if raw == CATALOG else raw
+
+        def released(pid):
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+            self.assertEqual(len(self.calls()), 1)
+
+        self.release.side_effect = released
+        with patch.object(os, "pread", side_effect=changed):
+            e = self.start()
+        self.assertEqual(self.ctrl.last["reason"], "sealed_catalog")
+        first, fallback = self.calls()
+        self.assertEqual([first[1], fallback[1]], [True, False])
+        self.assertNotIn("batch_prefix", e.info)
+        self.release.assert_called_once_with(first[0])
+        self.assertNotIn("IK2_BATCH_PREFIX_FILE", fallback[3])
+        self.assertTrue(any("tintero-prefixes" in name for name in first[4]))
+        self.assertFalse(any("tintero-prefixes" in name for name in fallback[4]))
+        for fd in Path("/proc/self/fd").iterdir():
+            with contextlib.suppress(FileNotFoundError):
+                self.assertNotIn("tintero-prefixes", os.readlink(fd))
+
+    def test_domain_check_and_descriptor_check_are_both_required(self):
+        path = Path(self.cfg["memory_policy"]["catalog"])
+        path.unlink()
+        for kind in ("fifo", "hardlink"):
+            with self.subTest(kind=kind):
+                if kind == "fifo":
+                    os.mkfifo(path, 0o600)
+                else:
+                    other = self.root / "other"
+                    other.write_bytes(CATALOG)
+                    os.link(other, path)
+                path.chmod(0o600)
+                with patch.object(profile, "cuts", side_effect=AssertionError):
+                    e = self.start()
+                self.assertEqual(self.ctrl.last["applied"], "original")
+                self.assertEqual(self.ctrl.last["reason"], "not_regular" if kind == "fifo" else "private_permissions")
+                self.assertFalse(self.calls()[-1][1])
+                e.close()
+                path.unlink()

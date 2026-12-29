@@ -256,3 +256,15 @@ Run the boundary tests without a GPU.
 python3 -B -m unittest serve.test_memory_lease serve.test_memory_attempt serve.test_memory_profile
 python3 -B -m unittest serve.test_memory_launch
 ```
+
+### Recovery checks
+
+`serve.test_memory_launch` runs real subprocesses with a synthetic
+line protocol and simulated memory readings. On Linux it exercises
+load cancellation, an incomplete readiness line, a helper retaining
+an inherited pipe, context resize, memory pressure after launch, and
+worker loss. It checks that a mismatched catalog or changed binding
+cannot restore a grant and that the fallback inherits no catalog.
+These checks do not replace native token and logit comparisons. For a
+manual change of operator or permissions, drain requests, stop all
+workers for that domain and restart the entire HTTP server.
